@@ -1,0 +1,1614 @@
+#!/usr/bin/python3
+"""SonoBus for Sona: play music and talk together over the internet.
+
+SonoBus (sonobus.net) sends high-quality, low-delay sound between people
+in a "group". Its own window cannot be read by a screen reader, so this
+window runs SonoBus without its window ("headless", from the fork at
+github.com/chasecichorz/sonobus) and talks to it through SonoBus's
+control socket (doc/control-socket.md in that fork).
+
+The window, from top to bottom (Tab moves between them, like Barnard):
+  Groups: the groups you saved. Enter joins or leaves.
+  People: everyone in the group you are in, with their volume, whether
+    you muted them, and the delay (latency). Left and Right arrows change
+    a person's volume, Control+M mutes them.
+  Your sound: your microphone volume, mute, hearing yourself, recording.
+  Chat: what was written in the group, and a box to write in.
+  Messages: a history of what happened, which is also spoken.
+
+Usage:
+  sona-sonobus          open the window
+  sona-sonobus --help   this text
+
+Saved groups are in ~/.config/sona/sonobus.json (only you can read it,
+because group passwords are in it). SonoBus keeps its own settings
+(microphone volume, buffers, sound device) in ~/.config/sonobus as usual.
+"""
+
+__version__ = "1.0"
+
+import json
+import os
+import pwd
+import socket
+import subprocess
+import sys
+import time
+
+CONFIG_DIR = os.path.expanduser("~/.config/sona")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "sonobus.json")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                         "sona-sonobus")
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/sona-sonobus-{os.getuid()}"
+SOCKET_PATH = os.path.join(RUNTIME_DIR, "sona-sonobus.sock")
+RECORD_DIR = os.path.expanduser("~/Music/SonoBus")
+
+# The SonoBus program (the package sets these), and PipeWire's JACK library,
+# which lets SonoBus use JACK through PipeWire (what pw-jack does).
+ENGINE = os.environ.get("SONA_SONOBUS_BIN", "sonobus")
+JACK_LIB = os.environ.get("SONA_SONOBUS_JACK_LIB", "")
+
+DEFAULT_SERVER = "aoo.sonobus.net"
+# The ALSA device that is PipeWire itself: SonoBus then follows the default
+# microphone and speakers chosen in Sona, like every other program.
+PIPEWIRE_ALSA = "PipeWire Sound Server"
+
+VOLUME_STEP = 10          # percent, for Left and Right
+MIC_STEP = 10
+BUFFER_CHOICES = [
+    ("auto", "Automatic (recommended)"),
+    ("auto-increase", "Automatic, only grows"),
+    ("initial-auto", "Set automatically once, then fixed"),
+    ("manual:10", "Fixed, 10 milliseconds"),
+    ("manual:20", "Fixed, 20 milliseconds"),
+    ("manual:40", "Fixed, 40 milliseconds"),
+    ("manual:80", "Fixed, 80 milliseconds"),
+    ("manual:160", "Fixed, 160 milliseconds"),
+]
+
+HELP_TEXT = """SonoBus keyboard help
+
+SonoBus sends sound between people in a group, with very little delay,
+for making music or talking together. Everyone uses the same group name
+(and password, if the group has one) on the same server.
+
+Like Barnard, the window has views. Tab moves to the next one.
+  Groups: the groups you saved.
+  People: everyone in the group you are in.
+  Your sound: microphone volume, mute, hearing yourself, recording.
+  Chat history and the message box.
+  Messages: a read-only history of what happened.
+F10 opens the menus; every action is in them. The Menu key, Shift+F10 or
+a right click on a line opens the actions for that line. Every action
+also has a button you can click.
+
+Anywhere in the window:
+  Control+N: add a group.
+  Control+J: join the selected group. Control+L: leave the group.
+  Control+Shift+M: mute or unmute your microphone (the others stop
+    hearing you).
+  Control+Shift+Up and Control+Shift+Down: your microphone louder or
+    quieter.
+  Control+Shift+H: hear yourself on or off (monitoring). Use headphones,
+    or the others hear themselves back.
+  Control+R: start or stop recording. Recordings go to Music, SonoBus.
+  Control+T: go to the message box, to write in the chat.
+  Control+I: say where you are: the group, your name and how many people.
+  F1: this help. Control+Q: quit (you leave the group).
+
+In the Groups list:
+  Enter: join this group, or leave it if you are in it.
+  Insert or Control+N: add a group. F2: change it. Delete: remove it.
+  A group has a name for the list, a server (normally aoo.sonobus.net,
+  the free public SonoBus server), the group name everyone uses, the
+  group password (if any), and your name as the others see it.
+
+In the People list:
+  Each line says the person, their volume, whether you muted them or
+  only hear them (solo), and the delay to them in milliseconds.
+  Left and Right arrows (or minus and plus): their volume down or up by
+  10 percent. Home: 100 percent.
+  Control+M or M: mute or unmute them (only for you).
+  S: solo (hear only them, and anyone else on solo).
+  B: their buffer. A bigger buffer means fewer dropouts but more delay.
+  Automatic is right almost always.
+  P: write a private message to them.
+
+Chat:
+  The chat history can be read with the arrow keys. New messages are
+  also spoken. In the message box, Enter sends. A private message goes
+  only to the person named above the box; Escape goes back to writing to
+  everyone.
+
+Sound:
+  SonoBus uses your default microphone and speakers, the ones chosen in
+  Sona's sound settings. Audio, Sound Device lets you choose devices for
+  SonoBus alone, through JACK, which can be a little faster.
+  Headphones are best: with speakers, the others may hear themselves.
+"""
+
+
+# ---------- saved groups ----------
+
+def full_name():
+    try:
+        gecos = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].strip()
+    except KeyError:
+        gecos = ""
+    return gecos or os.environ.get("USER", "") or "Sona user"
+
+
+def read_config():
+    """The saved settings, or None if the file is there but cannot be read."""
+    try:
+        with open(CONFIG_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    groups = data.get("groups", [])
+    if not isinstance(groups, list) or not all(
+            isinstance(g, dict) and all(isinstance(g.get(k, ""), str)
+                                        for k in ("name", "server", "group", "password", "username"))
+            for g in groups):
+        return None
+    return data
+
+
+def save_config(data):
+    """Write the settings, readable only by you (group passwords are in it).
+    A file that could not be read is kept under another name, not lost."""
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    kept = None
+    if os.path.exists(CONFIG_FILE) and read_config() is None:
+        kept = CONFIG_FILE + ".unreadable"
+        n = 1
+        while os.path.exists(kept):
+            n += 1
+            kept = f"{CONFIG_FILE}.unreadable{n}"
+        os.rename(CONFIG_FILE, kept)
+    os.replace(tmp, CONFIG_FILE)
+    return kept
+
+
+def group_text(g, joined=False):
+    server = g.get("server") or DEFAULT_SERVER
+    where = "the public server" if server.split(":")[0] == DEFAULT_SERVER else server
+    text = f"{g['name']}, group {g['group']} on {where}, as {g['username']}"
+    if joined:
+        text += ", joined"
+    return text
+
+
+def duration_text(seconds):
+    seconds = int(round(seconds))
+    m, s = divmod(seconds, 60)
+    if m == 0:
+        return f"{s} second{'s' if s != 1 else ''}"
+    return f"{m} minute{'s' if m != 1 else ''} {s} second{'s' if s != 1 else ''}"
+
+
+# ---------- SonoBus itself ----------
+
+class Engine:
+    """SonoBus running without its window, and the line-by-line JSON talk
+    with it over its control socket. Lives on the GTK main loop: nothing
+    here ever waits."""
+
+    def __init__(self, GLib, on_event, on_up, on_down):
+        self.GLib = GLib
+        self.on_event = on_event
+        self.on_up = on_up          # called once the socket answers
+        self.on_down = on_down      # called with a reason when SonoBus stops
+        self.proc = None
+        self.sock = None
+        self.watch = None
+        self.buf = b""
+        self.next_id = 1
+        self.waiting = {}           # id -> callback
+        self.connect_deadline = 0
+        self.stopping = False
+
+    def start(self):
+        os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        env = dict(os.environ)
+        if JACK_LIB:
+            env["LD_LIBRARY_PATH"] = JACK_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+            # ask PipeWire for small blocks while SonoBus runs, for less delay
+            env.setdefault("PIPEWIRE_LATENCY", "256/48000")
+        log = open(os.path.join(CACHE_DIR, "sonobus.log"), "w")
+        self.stopping = False
+        try:
+            self.proc = subprocess.Popen([ENGINE, "--headless", "--control-socket", SOCKET_PATH],
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                         env=env, start_new_session=True)
+        except OSError as e:
+            log.close()
+            self.on_down(f"SonoBus could not be started: {e.strerror}")
+            return
+        log.close()
+        self.connect_deadline = time.monotonic() + 20
+        self.GLib.timeout_add(200, self.try_connect)
+
+    def try_connect(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self.gone()
+            return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(SOCKET_PATH)
+        except OSError:
+            if time.monotonic() > self.connect_deadline:
+                self.on_down("SonoBus started but did not answer.")
+                self.stop()
+                return False
+            return True    # not listening yet: try again
+        s.setblocking(False)
+        self.sock = s
+        self.watch = self.GLib.io_add_watch(
+            s.fileno(), self.GLib.IO_IN | self.GLib.IO_HUP | self.GLib.IO_ERR, self.readable)
+        self.on_up()
+        return False
+
+    def readable(self, fd, cond):
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.watch = None
+            self.gone()
+            return False
+        self.buf += data
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "event" in msg and "id" not in msg:
+                self.on_event(msg)
+            else:
+                cb = self.waiting.pop(msg.get("id"), None)
+                if cb:
+                    cb(msg)
+        return True
+
+    def call(self, cmd, callback=None, **args):
+        """Send a command; callback(reply) is called when the answer comes."""
+        if self.sock is None:
+            if callback:
+                callback({"ok": False, "error": "SonoBus is not running"})
+            return
+        rid = self.next_id
+        self.next_id += 1
+        if callback:
+            self.waiting[rid] = callback
+        data = (json.dumps(dict(args, cmd=cmd, id=rid)) + "\n").encode()
+        try:
+            self.sock.setblocking(True)
+            self.sock.settimeout(2)
+            self.sock.sendall(data)
+        except OSError:
+            self.waiting.pop(rid, None)
+            if callback:
+                callback({"ok": False, "error": "SonoBus did not take the command"})
+        finally:
+            if self.sock is not None:
+                self.sock.setblocking(False)
+
+    @property
+    def running(self):
+        return self.sock is not None
+
+    def gone(self):
+        """The connection closed: SonoBus quit or crashed."""
+        if self.watch is not None:
+            self.GLib.source_remove(self.watch)
+            self.watch = None
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+        for cb in list(self.waiting.values()):
+            cb({"ok": False, "error": "SonoBus stopped"})
+        self.waiting.clear()
+        if not self.stopping:
+            code = self.proc.poll() if self.proc else None
+            self.on_down("SonoBus stopped unexpectedly" + (f" (exit code {code})" if code else "") + ".")
+
+    def stop(self, wait=3.0):
+        """Ask SonoBus to quit (it leaves the group and saves its settings);
+        if it does not, stop it. Only our own SonoBus process is touched."""
+        self.stopping = True
+        if self.sock is not None:
+            try:
+                self.sock.setblocking(True)
+                self.sock.settimeout(1)
+                self.sock.sendall(b'{"cmd": "quit"}\n')
+            except OSError:
+                pass
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.wait(wait)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+        if self.watch is not None:
+            self.GLib.source_remove(self.watch)
+            self.watch = None
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
+# ---------- the window ----------
+
+def run_gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib, GObject
+
+    class SonoBusWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="SonoBus")
+            self.set_default_size(640, 720)
+            self.announce_ok = self.can_announce()
+            cfg = read_config()
+            self.config_unreadable = cfg is None
+            self.config = cfg or {}
+            self.config.setdefault("groups", [])
+            self.joined_index = None      # which saved group we are in (or None)
+            self.joining_index = None
+            self.group_name = ""          # the group SonoBus says we are in
+            self.username = ""
+            self.status = {}
+            self.peers = []               # the last "peers" answer
+            self.person_rows = {}         # name -> (row, label)
+            self.shown_latency = {}       # name -> latency in the line now
+            self.chat_to = ""             # private message to (empty: everyone)
+            self.restarts = 0
+            self.quitting = False
+            # Just after joining, the people already in the group arrive one
+            # by one. They are said together ("Here: ...") once, not each as
+            # "joined".
+            self.settling_until = 0
+
+            accel = Gtk.AccelGroup()
+            self.add_accel_group(accel)
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.add(vbox)
+
+            # Menus: F10 opens them, like Barnard's.
+            menubar = Gtk.MenuBar()
+            vbox.pack_start(menubar, False, False, 0)
+            self.group_actions = [
+                ("_Join or Leave Selected Group", self.toggle_join, "Return", None),
+                ("_Join Selected Group", self.join_selected, "<Control>j", accel),
+                ("_Leave the Group", self.leave_group, "<Control>l", accel),
+                (None, None, None, None),
+                ("_Add a Group", self.add_group, "<Control>n", accel),
+                ("_Change Group", self.edit_group, "F2", None),
+                ("_Remove Group", self.remove_group, "Delete", None),
+                (None, None, None, None),
+                ("_Quit", self.quit_window, "<Control>q", accel),
+            ]
+            self.person_actions = [
+                ("_Louder", lambda: self.nudge_person(VOLUME_STEP), "Right", None),
+                ("_Quieter", lambda: self.nudge_person(-VOLUME_STEP), "Left", None),
+                ("Volume _100 Percent", lambda: self.set_person_volume(100), "Home", None),
+                ("_Mute or Unmute", self.toggle_person_mute, "<Control>m", None),
+                ("_Solo On or Off", self.toggle_person_solo, "s", None),
+                ("_Buffer...", self.person_buffer_menu, "b", None),
+                ("_Private Message...", self.private_message, "p", None),
+            ]
+            self.audio_actions = [
+                ("_Mute My Microphone, On or Off", self.toggle_mic_mute, "<Control><Shift>m", accel),
+                ("Microphone _Louder", lambda: self.nudge_mic(MIC_STEP), "<Control><Shift>Up", accel),
+                ("Microphone _Quieter", lambda: self.nudge_mic(-MIC_STEP), "<Control><Shift>Down", accel),
+                ("_Hear Myself, On or Off", self.toggle_monitor, "<Control><Shift>h", accel),
+                (None, None, None, None),
+                ("_Record, Start or Stop", self.toggle_record, "<Control>r", accel),
+                ("Open the Recordings _Folder", self.open_recordings, None, None),
+                (None, None, None, None),
+                ("Default _Buffer for Everyone...", self.default_buffer_menu, None, None),
+                ("Sound _Device...", self.choose_device, None, None),
+                (None, None, None, None),
+                ("_Where Am I", self.where_am_i, "<Control>i", accel),
+                ("Go to the _Message Box", self.focus_chat, "<Control>t", accel),
+                ("Res_tart SonoBus", self.restart_engine, None, None),
+            ]
+            menubar.append(self.make_menu("_Group", self.group_actions))
+            menubar.append(self.make_menu("_Person", self.person_actions))
+            menubar.append(self.make_menu("_Audio", self.audio_actions))
+            menubar.append(self.make_menu("_Help", [
+                ("_Keyboard Help", self.show_help, "F1", accel),
+                ("_About", self.show_about, None, None),
+            ]))
+
+            # A line that always says where you are (Control+I speaks it).
+            self.status_label = Gtk.Label(xalign=0)
+            self.status_label.set_margin_start(6)
+            self.status_label.set_line_wrap(True)
+            vbox.pack_start(self.status_label, False, False, 2)
+
+            # View 1: saved groups.
+            vbox.pack_start(self.heading("Groups"), False, False, 0)
+            self.groups = self.make_list("Groups", self.on_groups_key, self.group_menu)
+            gscroll = self.scrolled(self.groups, 110)
+            vbox.pack_start(gscroll, True, True, 0)
+            gbuttons = self.button_row([
+                ("Join", self.join_selected), ("Leave", self.leave_group),
+                ("Add Group", self.add_group), ("Change", self.edit_group),
+                ("Remove", self.remove_group)])
+            vbox.pack_start(gbuttons, False, False, 0)
+
+            # View 2: people in the group.
+            vbox.pack_start(self.heading("People"), False, False, 0)
+            self.people = self.make_list("People", self.on_people_key, self.person_menu)
+            pscroll = self.scrolled(self.people, 140)
+            vbox.pack_start(pscroll, True, True, 0)
+            pbuttons = self.button_row([
+                ("Quieter", lambda: self.nudge_person(-VOLUME_STEP)),
+                ("Louder", lambda: self.nudge_person(VOLUME_STEP)),
+                ("Mute or Unmute", self.toggle_person_mute),
+                ("Solo", self.toggle_person_solo),
+                ("Buffer", self.person_buffer_menu),
+                ("Private Message", self.private_message)])
+            vbox.pack_start(pbuttons, False, False, 0)
+
+            # View 3: your own sound.
+            vbox.pack_start(self.heading("Your sound"), False, False, 0)
+            mine = Gtk.Box(spacing=6)
+            mine.set_margin_start(6)
+            mic_label = Gtk.Label.new_with_mnemonic("Microphone _volume:")
+            mine.pack_start(mic_label, False, False, 0)
+            adj = Gtk.Adjustment(value=100, lower=0, upper=400,
+                                 step_increment=MIC_STEP, page_increment=50)
+            self.mic_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
+            self.mic_scale.set_digits(0)
+            self.mic_scale.set_hexpand(True)
+            self.mic_scale.set_value_pos(Gtk.PositionType.RIGHT)
+            self.mic_scale.get_accessible().set_name("Microphone volume, percent")
+            mic_label.set_mnemonic_widget(self.mic_scale)
+            self.mic_handler = self.mic_scale.connect("value-changed", self.mic_scale_moved)
+            mine.pack_start(self.mic_scale, True, True, 0)
+            vbox.pack_start(mine, False, False, 0)
+            toggles = Gtk.Box(spacing=6)
+            toggles.set_margin_start(6)
+            self.mic_mute = Gtk.CheckButton.new_with_mnemonic("Mute my mi_crophone")
+            self.mic_mute_handler = self.mic_mute.connect("toggled", lambda w: self.set_mic_mute(w.get_active()))
+            self.monitor = Gtk.CheckButton.new_with_mnemonic("_Hear myself")
+            self.monitor_handler = self.monitor.connect("toggled", lambda w: self.set_monitor(w.get_active()))
+            self.record = Gtk.ToggleButton.new_with_mnemonic("_Record")
+            self.record_handler = self.record.connect("toggled", lambda w: self.set_recording(w.get_active()))
+            buf = Gtk.Button.new_with_mnemonic("Default _buffer...")
+            buf.connect("clicked", lambda w: self.default_buffer_menu(widget=w))
+            dev = Gtk.Button.new_with_mnemonic("Sound _device...")
+            dev.connect("clicked", lambda w: self.choose_device())
+            for w in (self.mic_mute, self.monitor, self.record, buf, dev):
+                toggles.pack_start(w, False, False, 0)
+            vbox.pack_start(toggles, False, False, 0)
+
+            # View 4: chat.
+            vbox.pack_start(self.heading("Chat"), False, False, 0)
+            self.chat = Gtk.TextView()
+            self.chat.set_editable(False)
+            self.chat.set_cursor_visible(True)
+            self.chat.set_wrap_mode(Gtk.WrapMode.WORD)
+            self.chat.get_accessible().set_name("Chat history")
+            cscroll = self.scrolled(self.chat, 100)
+            vbox.pack_start(cscroll, True, True, 0)
+            send_box = Gtk.Box(spacing=6)
+            send_box.set_margin_start(6)
+            self.to_label = Gtk.Label.new_with_mnemonic("Message to _everyone:")
+            send_box.pack_start(self.to_label, False, False, 0)
+            self.entry = Gtk.Entry()
+            self.entry.set_hexpand(True)
+            self.entry.get_accessible().set_name("Message to everyone")
+            self.to_label.set_mnemonic_widget(self.entry)
+            self.entry.connect("activate", lambda w: self.send_chat())
+            self.entry.connect("key-press-event", self.on_entry_key)
+            send_box.pack_start(self.entry, True, True, 0)
+            send = Gtk.Button.new_with_mnemonic("_Send")
+            send.connect("clicked", lambda w: self.send_chat())
+            send_box.pack_start(send, False, False, 0)
+            vbox.pack_start(send_box, False, False, 0)
+
+            # View 5: messages.
+            self.messages = Gtk.TextView()
+            self.messages.set_editable(False)
+            self.messages.set_cursor_visible(True)
+            self.messages.set_wrap_mode(Gtk.WrapMode.WORD)
+            self.messages.get_accessible().set_name("Messages")
+            mscroll = self.scrolled(self.messages, 80)
+            vbox.pack_start(mscroll, False, True, 0)
+
+            vbox.set_focus_chain([gscroll, pscroll, mine, toggles, cscroll, send_box, mscroll])
+            self.connect("key-press-event", self.on_window_key)
+            self.connect("delete-event", self.on_delete)
+
+            self.engine = Engine(GLib, self.on_event, self.engine_up, self.engine_down)
+            self.refresh_groups(take_focus=True)
+            self.refresh_people()
+            self.update_status_line()
+            if self.config_unreadable:
+                self.say("The saved groups file could not be read. It is kept as it is "
+                         "until you add a group.", speak=False)
+            self.say("Press F1 for keyboard help, F10 for the menus.", speak=False)
+
+            self.engine.start()
+            GLib.timeout_add_seconds(2, self.poll)
+
+        # ---------- building ----------
+        def heading(self, text):
+            lab = Gtk.Label(xalign=0)
+            lab.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
+            lab.set_margin_start(6)
+            lab.set_margin_top(4)
+            return lab
+
+        def scrolled(self, widget, height):
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_min_content_height(height)
+            sc.add(widget)
+            return sc
+
+        def make_list(self, name, on_key, menu):
+            lb = Gtk.ListBox()
+            lb.set_selection_mode(Gtk.SelectionMode.BROWSE)
+            lb.get_accessible().set_name(name)
+            lb.connect("key-press-event", on_key)
+            lb.connect("popup-menu", lambda w: menu(None) or True)
+            lb.connect("button-press-event", lambda w, e: self.on_click(w, e, menu))
+            lb.connect("row-activated", lambda w, r: None)
+            # On a touchscreen, a finger held on a line is the right click.
+            hold = Gtk.GestureLongPress.new(lb)
+            hold.set_touch_only(True)
+            hold.connect("pressed", self.on_held, lb, menu)
+            lb.hold = hold
+            return lb
+
+        def button_row(self, items):
+            """Buttons for the mouse and touch. They never take the keyboard
+            focus, so Tab goes from view to view as before; every one of
+            them is also in the menus with its key."""
+            box = Gtk.Box(spacing=4)
+            box.set_margin_start(6)
+            for label, cb in items:
+                b = Gtk.Button(label=label, can_focus=False)
+                b.connect("clicked", lambda w, f=cb: self.run_action(f))
+                box.pack_start(b, False, False, 0)
+            return box
+
+        def make_menu(self, title, items):
+            top = Gtk.MenuItem.new_with_mnemonic(title)
+            menu = Gtk.Menu()
+            for label, cb, key, accel in items:
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                mi = Gtk.MenuItem.new_with_mnemonic(label)
+                mi.connect("activate", lambda w, f=cb: GLib.idle_add(self.run_action, f))
+                if key:
+                    k, mods = Gtk.accelerator_parse(key)
+                    if accel is not None:
+                        mi.add_accelerator("activate", accel, k, mods, Gtk.AccelFlags.VISIBLE)
+                    else:
+                        mi.get_child().set_accel(k, mods)  # shown only; the list has the key
+                menu.append(mi)
+            top.set_submenu(menu)
+            return top
+
+        def run_action(self, f):
+            f()
+            return False
+
+        def popup(self, items, widget, event):
+            menu = Gtk.Menu()
+            for label, cb, _key, _accel in items:
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                mi = Gtk.MenuItem.new_with_mnemonic(label)
+                mi.connect("activate", lambda w, f=cb: GLib.idle_add(self.run_action, f))
+                menu.append(mi)
+            menu.attach_to_widget(widget, None)
+            menu.show_all()
+            if event is not None:
+                menu.popup_at_pointer(event)
+            else:
+                menu.popup_at_widget(widget, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+            menu.select_first(False)
+
+        def row(self, text, **attrs):
+            r = Gtk.ListBoxRow()
+            lab = Gtk.Label(xalign=0)
+            lab.set_margin_top(3)
+            lab.set_margin_bottom(3)
+            lab.set_margin_start(6)
+            r.add(lab)
+            for k, v in attrs.items():
+                setattr(r, k, v)
+            r.label = lab
+            self.set_row(r, text)
+            return r
+
+        def set_row(self, r, text):
+            r.label.set_text(text)
+            r.get_accessible().set_name(text)
+
+        # ---------- speaking ----------
+        def say(self, text, speak=True):
+            """Add a line to Messages, and have the screen reader say it."""
+            buf = self.messages.get_buffer()
+            if buf.get_char_count():
+                buf.insert(buf.get_end_iter(), "\n")
+            buf.insert(buf.get_end_iter(), text)
+            buf.place_cursor(buf.get_end_iter())
+            self.messages.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+            if speak:
+                self.speak(text)
+
+        def can_announce(self):
+            try:
+                gi.require_version("Atk", "1.0")
+                from gi.repository import Atk
+                return "announcement" in GObject.signal_list_names(Atk.Object)
+            except (ImportError, ValueError):
+                return False
+
+        def speak(self, text):
+            # Like the rest of Sona: an announcement, which the screen reader
+            # speaks; spd-say only where none can be sent.
+            log = os.environ.get("SONA_SAY_LOG")
+            if log:     # for tests: what would have been said
+                with open(log, "a") as f:
+                    f.write(text + "\n")
+            if self.announce_ok:
+                try:
+                    self.get_accessible().emit("announcement", text)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                subprocess.Popen(["spd-say", "-P", "message", "--", text],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+        def error(self, text):
+            self.say("Error: " + text)
+
+        # ---------- SonoBus starting and stopping ----------
+        def engine_up(self):
+            self.say("SonoBus is ready.", speak=False)
+            self.engine.call("audio", self.check_audio)
+            self.engine.call("status", self.got_status)
+
+        def engine_down(self, reason):
+            self.group_name = ""
+            self.joined_index = None
+            self.peers = []
+            self.refresh_groups()
+            self.refresh_people()
+            self.update_status_line()
+            if self.quitting:
+                return
+            self.say(reason)
+            if self.restarts < 3:
+                self.restarts += 1
+                self.say("Starting SonoBus again.", speak=False)
+                GLib.timeout_add_seconds(2, lambda: self.engine.start() and False)
+
+        def restart_engine(self):
+            self.say("Restarting SonoBus. You leave the group.")
+            self.restarts = 0
+            self.engine.stop()
+            self.engine_down("SonoBus stopped.")  # updates the window
+            self.engine.start()
+
+        def check_audio(self, r):
+            """Open the sound device the window is set to use: by default
+            PipeWire itself (SonoBus follows Sona's default microphone and
+            speakers), or the JACK devices chosen in Sound Device."""
+            if not r.get("ok"):
+                return
+            want = self.config.get("audio") or {}
+            if want.get("type") == "JACK" and want.get("input") and want.get("output"):
+                if not (r.get("type") == "JACK" and r.get("input") == want["input"]
+                        and r.get("output") == want["output"] and r.get("running")):
+                    self.engine.call("set_audio", self.audio_set, type="JACK",
+                                     input=want["input"], output=want["output"])
+                return
+            if not (r.get("type") == "ALSA" and r.get("input") == PIPEWIRE_ALSA
+                    and r.get("output") == PIPEWIRE_ALSA and r.get("running")):
+                self.engine.call("set_audio", self.audio_set, type="ALSA",
+                                 input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA)
+
+        def audio_set(self, r):
+            if not r.get("ok"):
+                self.error("The sound device could not be opened: " + r.get("error", ""))
+            elif not r.get("running"):
+                self.error("The sound device is not running.")
+
+        def on_delete(self, *args):
+            self.quit_window()
+            return True
+
+        def quit_window(self):
+            self.quitting = True
+            self.hide()
+            # leaves the group, saves SonoBus's settings, and ends it
+            self.engine.stop()
+            self.get_application().quit()
+
+        # ---------- events from SonoBus ----------
+        def on_event(self, ev):
+            name = ev.get("event")
+            if name == "connected":
+                if not ev.get("ok"):
+                    self.joining_index = None
+                    self.error("Could not connect to the server: " + (ev.get("error") or "no answer"))
+                    self.refresh_groups()
+            elif name == "renamed":
+                self.say(f"Your name is taken on that server, trying {ev.get('username')}.")
+            elif name == "group_joined":
+                if ev.get("ok"):
+                    self.group_name = ev.get("group", "")
+                    self.joined_index = self.joining_index
+                    self.joining_index = None
+                    self.refresh_groups()
+                    self.engine.call("status", self.got_status)
+                    self.settling_until = time.monotonic() + 2.5
+                    GLib.timeout_add(2500, self.after_join)
+                else:
+                    self.joining_index = None
+                    self.error("Could not join the group: " + (ev.get("error") or "refused"))
+                    self.engine.call("disconnect")
+                    self.refresh_groups()
+            elif name == "group_left":
+                self.group_name = ""
+                self.joined_index = None
+                self.refresh_groups()
+            elif name == "disconnected":
+                if self.group_name or self.joined_index is not None:
+                    self.say("Disconnected from the server.")
+                self.group_name = ""
+                self.joined_index = None
+                self.peers = []
+                self.refresh_groups()
+                self.refresh_people()
+                self.update_status_line()
+            elif name == "peer_joined":
+                if time.monotonic() >= self.settling_until:
+                    self.say(f"{ev.get('user')} joined.")
+                self.engine.call("peers", self.got_peers)
+            elif name == "peer_left":
+                self.say(f"{ev.get('user')} left.")
+                self.engine.call("peers", self.got_peers)
+            elif name == "peer_join_failed":
+                self.say(f"Could not connect to {ev.get('user')}. A firewall may be in the way.")
+            elif name == "peer_changed":
+                self.engine.call("peers", self.got_peers)
+            elif name == "chat":
+                self.chat_received(ev)
+            elif name == "error":
+                self.error(ev.get("message", "something went wrong"))
+            elif name == "recording_stopped":
+                self.set_record_button(False)
+
+        # ---------- status and people ----------
+        def poll(self):
+            if self.engine.running:
+                self.engine.call("status", self.got_status)
+                if self.group_name:
+                    self.engine.call("peers", self.got_peers)
+            return True
+
+        def got_status(self, r):
+            if not r.get("ok"):
+                return
+            self.status = r
+            was = self.group_name
+            self.group_name = r.get("group", "")
+            self.username = r.get("username", "")
+            if was and not self.group_name:
+                self.joined_index = None
+                self.peers = []
+                self.refresh_groups()
+                self.refresh_people()
+            # the controls follow SonoBus, without acting on it again
+            with GObject.signal_handler_block(self.mic_scale, self.mic_handler):
+                if not self.mic_scale.has_focus():
+                    self.mic_scale.set_value(round(r.get("mic_gain", 1.0) * 100))
+            with GObject.signal_handler_block(self.mic_mute, self.mic_mute_handler):
+                self.mic_mute.set_active(bool(r.get("mic_muted")))
+            with GObject.signal_handler_block(self.monitor, self.monitor_handler):
+                self.monitor.set_active(bool(r.get("monitor_on")))
+            self.set_record_button(bool(r.get("recording")))
+            self.update_status_line()
+
+        def set_record_button(self, on):
+            with GObject.signal_handler_block(self.record, self.record_handler):
+                self.record.set_active(on)
+                self.record.set_label("Stop _recording" if on else "_Record")
+
+        def status_text(self):
+            if not self.engine.running:
+                return "SonoBus is not running."
+            if not self.group_name:
+                return "Not in a group."
+            n = len(self.peers)
+            people = "nobody else yet" if n == 0 else f"{n} other {'person' if n == 1 else 'people'}"
+            text = f"In group {self.group_name} as {self.username}, with {people}."
+            if self.status.get("mic_muted"):
+                text += " Your microphone is muted."
+            if self.status.get("recording"):
+                text += " Recording."
+            return text
+
+        def update_status_line(self):
+            self.status_label.set_text(self.status_text())
+
+        def where_am_i(self):
+            self.speak(self.status_text())
+
+        def after_join(self):
+            if self.group_name:
+                self.engine.call("peers", self.got_peers_after_join)
+            return False
+
+        def got_peers_after_join(self, r):
+            self.got_peers(r)
+            n = len(self.peers)
+            who = "Nobody else is here yet." if n == 0 else (
+                "Here: " + ", ".join(p["name"] for p in self.peers) + ".")
+            self.say(f"Joined {self.group_name}. {who}")
+
+        def got_peers(self, r):
+            if not r.get("ok"):
+                return
+            self.peers = r.get("peers", [])
+            self.refresh_people()
+            self.update_status_line()
+
+        def person_text(self, p, latency=None):
+            text = f"{p['name']}, volume {round(p.get('gain', 1) * 100)} percent"
+            if p.get("muted"):
+                text += ", muted"
+            if p.get("soloed"):
+                text += ", solo"
+            if not p.get("connected"):
+                text += ", connecting"
+            elif latency:
+                text += f", delay {latency} milliseconds"
+            return text
+
+        def latency_for(self, p):
+            """The delay shown in a line. It changes a little all the time;
+            the line (and so what the screen reader reads) only changes when
+            it has moved by 20 milliseconds or more."""
+            lat = p.get("latency_ms")
+            if not lat or p.get("latency_estimated"):
+                return self.shown_latency.get(p["name"])
+            lat = int(round(lat / 10.0) * 10)
+            old = self.shown_latency.get(p["name"])
+            if old is None or abs(old - lat) >= 20:
+                self.shown_latency[p["name"]] = lat
+                return lat
+            return old
+
+        def refresh_people(self):
+            """Keep the lines in place and change only their text, so the
+            focus stays on the same person (like Barnard)."""
+            had_focus = self.people.has_focus() or any(r.has_focus() for r in self.people.get_children())
+            sel = self.selected_person()
+            names = [p["name"] for p in self.peers]
+            current = [getattr(r, "person", None) for r in self.people.get_children()]
+            if current != names or not names:
+                for child in self.people.get_children():
+                    self.people.remove(child)
+                self.person_rows = {}
+                for p in self.peers:
+                    r = self.row(self.person_text(p, self.latency_for(p)), person=p["name"])
+                    self.people.add(r)
+                    self.person_rows[p["name"]] = r
+                if not self.peers:
+                    hint = ("Nobody else is in the group yet." if self.group_name
+                            else "Join a group to see the people in it.")
+                    self.people.add(self.row(hint, person=None))
+                self.people.show_all()
+                target = self.person_rows.get(sel) or self.people.get_row_at_index(0)
+                if target is not None:
+                    self.people.select_row(target)
+                    if had_focus:
+                        target.grab_focus()
+            else:
+                for p in self.peers:
+                    r = self.person_rows.get(p["name"])
+                    if r is not None:
+                        text = self.person_text(p, self.latency_for(p))
+                        if r.label.get_text() != text:
+                            self.set_row(r, text)
+
+        def selected_person(self):
+            r = self.people.get_selected_row()
+            return getattr(r, "person", None) if r else None
+
+        def need_person(self):
+            name = self.selected_person()
+            if not name:
+                self.say("Nobody selected. People are listed once you are in a group.")
+            return name
+
+        def peer_info(self, name):
+            return next((p for p in self.peers if p["name"] == name), None)
+
+        def person_changed(self, r, spoken=None):
+            if not r.get("ok"):
+                self.error(r.get("error", "That did not work."))
+                return
+            p = r["peer"]
+            for i, old in enumerate(self.peers):
+                if old["name"] == p["name"]:
+                    self.peers[i] = p
+            self.refresh_people()
+            if spoken:
+                self.speak(spoken(p))
+
+        def set_person_volume(self, pct):
+            name = self.need_person()
+            if not name:
+                return
+            pct = max(0, min(200, pct))
+            self.engine.call("set_peer", lambda r: self.person_changed(
+                r, lambda p: f"{p['name']}, {round(p['gain'] * 100)} percent"),
+                peer=name, gain=pct / 100.0)
+
+        def nudge_person(self, delta):
+            name = self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name)
+            now = round((p.get("gain", 1.0) if p else 1.0) * 100)
+            self.set_person_volume(int(round((now + delta) / VOLUME_STEP) * VOLUME_STEP))
+
+        def toggle_person_mute(self):
+            name = self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+            self.engine.call("set_peer", lambda r: self.person_changed(
+                r, lambda q: f"{q['name']} {'muted' if q['muted'] else 'unmuted'}."),
+                peer=name, muted=not p.get("muted"))
+
+        def toggle_person_solo(self):
+            name = self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+            self.engine.call("set_peer", lambda r: self.person_changed(
+                r, lambda q: f"Solo {'on' if q['soloed'] else 'off'} for {q['name']}."),
+                peer=name, solo=not p.get("soloed"))
+
+        def buffer_args(self, choice):
+            if choice.startswith("manual:"):
+                return {"mode": "manual", "ms": float(choice.split(":")[1])}
+            return {"mode": choice}
+
+        def buffer_items(self, apply, current=None):
+            items = []
+            for choice, label in BUFFER_CHOICES:
+                mark = " (now)" if choice == current else ""
+                items.append((label.replace("_", "__") + mark, lambda c=choice: apply(c), None, None))
+            return items
+
+        def person_buffer_menu(self, event=None):
+            name = self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+            current = p.get("buffer_mode")
+            if current == "manual":
+                current = f"manual:{int(round(p.get('buffer_ms', 0)))}"
+
+            def apply(choice):
+                a = self.buffer_args(choice)
+                args = {"buffer_mode": a["mode"]}
+                if "ms" in a:
+                    args["buffer_ms"] = a["ms"]
+                self.engine.call("set_peer", lambda r: self.person_changed(
+                    r, lambda q: f"Buffer for {q['name']}: {self.buffer_label(choice)}."),
+                    peer=name, **args)
+            row = self.person_rows.get(name) or self.people
+            self.popup(self.buffer_items(apply, current), row, event)
+
+        def buffer_label(self, choice):
+            return dict(BUFFER_CHOICES).get(choice, choice)
+
+        def default_buffer_menu(self, event=None, widget=None):
+            current = self.status.get("default_buffer_mode")
+
+            def apply(choice):
+                a = self.buffer_args(choice)
+                self.engine.call("set_default_buffer", lambda r: self.say(
+                    f"Buffer for everyone: {self.buffer_label(choice)}." if r.get("ok")
+                    else "Error: " + r.get("error", "")), all=True, **a)
+            self.popup(self.buffer_items(apply, current), widget or self.people, event)
+
+        # ---------- your microphone ----------
+        def my_sound_changed(self, r, spoken=None):
+            if not r.get("ok"):
+                self.error(r.get("error", "That did not work."))
+                return
+            self.status.update({k: v for k, v in r.items() if k not in ("ok", "id", "cmd")})
+            self.got_status(self.status)
+            if spoken:
+                self.speak(spoken(r))
+
+        def mic_scale_moved(self, scale):
+            pct = int(round(scale.get_value()))
+            self.engine.call("set_mic", lambda r: self.my_sound_changed(r), gain=pct / 100.0)
+
+        def nudge_mic(self, delta):
+            now = round(self.status.get("mic_gain", 1.0) * 100)
+            pct = max(0, min(400, int(round((now + delta) / MIC_STEP) * MIC_STEP)))
+            self.engine.call("set_mic", lambda r: self.my_sound_changed(
+                r, lambda q: f"Microphone {round(q['mic_gain'] * 100)} percent."), gain=pct / 100.0)
+
+        def set_mic_mute(self, muted):
+            self.engine.call("set_mic", lambda r: self.my_sound_changed(
+                r, lambda q: "Microphone muted. The others do not hear you." if q["mic_muted"]
+                else "Microphone on."), muted=muted)
+
+        def toggle_mic_mute(self):
+            self.set_mic_mute(not self.status.get("mic_muted"))
+
+        def set_monitor(self, on):
+            self.engine.call("set_monitor", lambda r: self.my_sound_changed(
+                r, lambda q: "You hear yourself." if q["monitor_on"] else "You no longer hear yourself."),
+                on=on)
+
+        def toggle_monitor(self):
+            self.set_monitor(not self.status.get("monitor_on"))
+
+        # ---------- recording ----------
+        def set_recording(self, on):
+            if on:
+                os.makedirs(RECORD_DIR, exist_ok=True)
+
+                def started(r):
+                    if r.get("ok"):
+                        self.status["recording"] = True
+                        self.set_record_button(True)
+                        self.say("Recording. The file is " + os.path.basename(r.get("file", "")) + ", in Music, SonoBus.")
+                    else:
+                        self.set_record_button(False)
+                        self.error("Recording did not start: " + r.get("error", ""))
+                self.engine.call("record_start", started, folder=RECORD_DIR)
+            else:
+                def stopped(r):
+                    self.status["recording"] = False
+                    self.set_record_button(False)
+                    if r.get("ok"):
+                        self.say(f"Recording stopped after {duration_text(r.get('seconds', 0))}. "
+                                 "It is in Music, SonoBus.")
+                    else:
+                        self.error(r.get("error", "Not recording."))
+                self.engine.call("record_stop", stopped)
+
+        def toggle_record(self):
+            self.set_recording(not self.status.get("recording"))
+
+        def open_recordings(self):
+            os.makedirs(RECORD_DIR, exist_ok=True)
+            try:
+                subprocess.Popen(["xdg-open", RECORD_DIR], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                self.error(f"Could not open the folder: {e.strerror}")
+
+        # ---------- chat ----------
+        def chat_add(self, line):
+            buf = self.chat.get_buffer()
+            if buf.get_char_count():
+                buf.insert(buf.get_end_iter(), "\n")
+            buf.insert(buf.get_end_iter(), line)
+            if not self.chat.has_focus():   # don't move a reader's cursor
+                buf.place_cursor(buf.get_end_iter())
+                self.chat.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+
+        def chat_received(self, ev):
+            who = ev.get("from") or "Someone"
+            msg = ev.get("message", "")
+            if ev.get("private"):
+                self.chat_add(f"{who}, privately: {msg}")
+                self.speak(f"{who}, privately: {msg}")
+            else:
+                self.chat_add(f"{who}: {msg}")
+                self.speak(f"{who}: {msg}")
+
+        def send_chat(self):
+            text = self.entry.get_text().strip()
+            if not text:
+                return
+            if not self.group_name:
+                self.say("Join a group first.")
+                return
+            to = self.chat_to
+
+            def sent(r):
+                if r.get("ok"):
+                    self.entry.set_text("")
+                    self.chat_add(f"You{' to ' + to if to else ''}: {text}")
+                    self.speak("Sent.")
+                else:
+                    self.error("Not sent: " + r.get("error", ""))
+            self.engine.call("chat", sent, text=text, to=to)
+
+        def set_chat_to(self, name):
+            self.chat_to = name or ""
+            label = f"Message to _{name}:" if name else "Message to _everyone:"
+            self.to_label.set_text_with_mnemonic(label)
+            self.entry.get_accessible().set_name(f"Private message to {name}" if name else "Message to everyone")
+
+        def private_message(self):
+            name = self.need_person()
+            if not name:
+                return
+            self.set_chat_to(name)
+            self.entry.grab_focus()
+            self.speak(f"Private message to {name}. Escape writes to everyone again.")
+
+        def focus_chat(self):
+            self.entry.grab_focus()
+
+        def on_entry_key(self, widget, event):
+            if Gdk.keyval_name(event.keyval) == "Escape" and self.chat_to:
+                self.set_chat_to("")
+                self.speak("Message to everyone.")
+                return True
+            return False
+
+        # ---------- groups ----------
+        def refresh_groups(self, take_focus=False, focus_index=None):
+            had_focus = self.groups.has_focus() or any(r.has_focus() for r in self.groups.get_children())
+            sel = self.selected_group_index()
+            if focus_index is not None:
+                sel = focus_index
+            for child in self.groups.get_children():
+                self.groups.remove(child)
+            gs = self.config["groups"]
+            for i, g in enumerate(gs):
+                text = group_text(g, joined=(i == self.joined_index and bool(self.group_name)))
+                if i == self.joining_index:
+                    text += ", joining"
+                self.groups.add(self.row(text, gindex=i))
+            if not gs:
+                self.groups.add(self.row("No groups yet. Press Control+N to add one.", gindex=None))
+            self.groups.show_all()
+            target = None
+            if sel is not None and gs:
+                target = self.groups.get_row_at_index(min(sel, len(gs) - 1))
+            if target is None:
+                target = self.groups.get_row_at_index(0)
+            self.groups.select_row(target)
+            if had_focus or take_focus:
+                target.grab_focus()
+
+        def selected_group_index(self):
+            r = self.groups.get_selected_row()
+            return getattr(r, "gindex", None) if r else None
+
+        def need_group(self):
+            i = self.selected_group_index()
+            if i is None:
+                self.say("No group selected. Press Control+N to add one.")
+            return i
+
+        def toggle_join(self):
+            i = self.need_group()
+            if i is None:
+                return
+            if self.group_name and i == self.joined_index:
+                self.leave_group()
+            else:
+                self.join_selected()
+
+        def join_selected(self):
+            i = self.need_group()
+            if i is None:
+                return
+            if not self.engine.running:
+                self.say("SonoBus is not running. Try Audio, Restart SonoBus.")
+                return
+            g = self.config["groups"][i]
+            self.joining_index = i
+            self.refresh_groups()
+            self.say(f"Joining {g['name']}.")
+
+            def answered(r):
+                if not r.get("ok"):
+                    self.joining_index = None
+                    self.refresh_groups()
+                    self.error(r.get("error", "Could not join."))
+            self.engine.call("connect", answered, server=g.get("server") or DEFAULT_SERVER,
+                             group=g["group"], password=g.get("password", ""),
+                             username=g.get("username") or full_name())
+
+        def leave_group(self):
+            if not self.group_name and self.joining_index is None:
+                self.say("You are not in a group.")
+                return
+            name = self.group_name
+
+            def left(r):
+                self.group_name = ""
+                self.joined_index = None
+                self.joining_index = None
+                self.peers = []
+                self.refresh_groups()
+                self.refresh_people()
+                self.update_status_line()
+                self.say(f"Left {name}." if name else "Stopped joining.")
+            self.engine.call("disconnect", left)
+
+        def group_dialog(self, title, g=None):
+            g = dict(g or {})
+            d = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            ok = d.add_button("_Save", Gtk.ResponseType.OK)
+            ok.set_can_default(True)
+            d.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            grid.set_margin_start(10)
+            grid.set_margin_end(10)
+            grid.set_margin_top(10)
+            fields = [
+                ("name", "_Name in your list:", g.get("name", ""), False),
+                ("group", "_Group name (everyone uses the same):", g.get("group", ""), False),
+                ("password", "Group _password (if it has one):", g.get("password", ""), True),
+                ("username", "_Your name, as the others see it:", g.get("username") or full_name(), False),
+                ("server", "Se_rver:", g.get("server") or DEFAULT_SERVER, False),
+            ]
+            entries = {}
+            for row, (key, label, value, secret) in enumerate(fields):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                e = Gtk.Entry()
+                e.set_text(value)
+                e.set_activates_default(True)
+                e.set_hexpand(True)
+                if secret:
+                    e.set_visibility(False)
+                lab.set_mnemonic_widget(e)
+                e.get_accessible().set_name(label.replace("_", "").rstrip(":"))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(e, 1, row, 1, 1)
+                entries[key] = e
+            show = Gtk.CheckButton.new_with_mnemonic("Sh_ow the password")
+            show.connect("toggled", lambda w: entries["password"].set_visibility(w.get_active()))
+            grid.attach(show, 1, len(fields), 1, 1)
+            note = Gtk.Label(xalign=0)
+            note.set_line_wrap(True)
+            note.set_text("The server is normally aoo.sonobus.net, the free public SonoBus "
+                          "server. A group on a private server is written as address:port.")
+            grid.attach(note, 0, len(fields) + 1, 2, 1)
+            d.get_content_area().pack_start(grid, True, True, 0)
+            d.show_all()
+            entries["name" if not g.get("name") else "group"].grab_focus()
+            while True:
+                resp = d.run()
+                if resp != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return None
+                out = {k: e.get_text().strip() for k, e in entries.items()}
+                out["password"] = entries["password"].get_text()   # spaces may matter
+                if not out["group"]:
+                    self.speak("A group name is needed.")
+                    entries["group"].grab_focus()
+                    continue
+                if not out["username"]:
+                    self.speak("Your name is needed.")
+                    entries["username"].grab_focus()
+                    continue
+                out["name"] = out["name"] or out["group"]
+                out["server"] = out["server"] or DEFAULT_SERVER
+                d.destroy()
+                return out
+
+        def save(self):
+            kept = save_config(self.config)
+            self.config_unreadable = False
+            if kept:
+                self.say("The old saved groups file could not be read. "
+                         f"It was kept as {os.path.basename(kept)}.")
+
+        def add_group(self):
+            g = self.group_dialog("Add a Group")
+            if not g:
+                return
+            self.config["groups"].append(g)
+            self.save()
+            self.refresh_groups(take_focus=True, focus_index=len(self.config["groups"]) - 1)
+            self.say(f"Added {g['name']}. Press Enter on it to join.")
+
+        def edit_group(self):
+            i = self.need_group()
+            if i is None:
+                return
+            g = self.group_dialog("Change Group", self.config["groups"][i])
+            if not g:
+                return
+            self.config["groups"][i] = g
+            self.save()
+            self.refresh_groups(take_focus=True, focus_index=i)
+            self.say(f"Saved {g['name']}." + (" It is used the next time you join." if i == self.joined_index else ""))
+
+        def remove_group(self):
+            i = self.need_group()
+            if i is None:
+                return
+            g = self.config["groups"][i]
+            d = Gtk.MessageDialog(transient_for=self, modal=True,
+                                  message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.YES_NO,
+                                  text=f"Remove the group {g['name']} from your list?")
+            resp = d.run()
+            d.destroy()
+            if resp != Gtk.ResponseType.YES:
+                return
+            del self.config["groups"][i]
+            if self.joined_index is not None:
+                if self.joined_index == i:
+                    self.joined_index = None
+                elif self.joined_index > i:
+                    self.joined_index -= 1
+            self.save()
+            self.refresh_groups(take_focus=True, focus_index=max(0, i - 1))
+            self.say(f"Removed {g['name']}.")
+
+        # ---------- sound device ----------
+        def choose_device(self):
+            if not self.engine.running:
+                self.say("SonoBus is not running.")
+                return
+            self.engine.call("audio", self.device_dialog)
+
+        def device_dialog(self, r):
+            if not r.get("ok"):
+                self.error(r.get("error", "No sound information."))
+                return
+            jack = next((t for t in r.get("types", []) if t.get("type") == "JACK"), None)
+            d = Gtk.Dialog(title="Sound Device", transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_OK", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            box.set_margin_start(10)
+            box.set_margin_end(10)
+            box.set_margin_top(10)
+            follow = Gtk.RadioButton.new_with_mnemonic(
+                None, "_Follow Sona's default microphone and speakers (recommended)")
+            choose = Gtk.RadioButton.new_with_mnemonic_from_widget(
+                follow, "_Choose devices for SonoBus alone (JACK, a little faster)")
+            box.pack_start(follow, False, False, 0)
+            box.pack_start(choose, False, False, 0)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            combos = {}
+            for row, (key, label) in enumerate((("input", "_Microphone:"), ("output", "_Speakers or headphones:"))):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                c = Gtk.ComboBoxText()
+                names = (jack or {}).get("inputs" if key == "input" else "outputs", [])
+                for n in names:
+                    c.append_text(n)
+                want = (self.config.get("audio") or {}).get(key)
+                if want in names:
+                    c.set_active(names.index(want))
+                elif r.get("type") == "JACK" and r.get(key) in names:
+                    c.set_active(names.index(r.get(key)))
+                elif names:
+                    c.set_active(0)
+                lab.set_mnemonic_widget(c)
+                c.get_accessible().set_name(label.replace("_", "").rstrip(":"))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(c, 1, row, 1, 1)
+                combos[key] = c
+            box.pack_start(grid, False, False, 0)
+            if not jack or not jack.get("inputs"):
+                choose.set_sensitive(False)
+                grid.set_sensitive(False)
+            choose.bind_property("active", grid, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+            if (self.config.get("audio") or {}).get("type") == "JACK" and choose.get_sensitive():
+                choose.set_active(True)
+            else:
+                follow.set_active(True)
+            d.get_content_area().pack_start(box, True, True, 0)
+            d.show_all()
+            (choose if choose.get_active() else follow).grab_focus()
+            resp = d.run()
+            use_jack = choose.get_active()
+            inp = combos["input"].get_active_text()
+            out = combos["output"].get_active_text()
+            d.destroy()
+            if resp != Gtk.ResponseType.OK:
+                return
+            if use_jack and inp and out:
+                self.config["audio"] = {"type": "JACK", "input": inp, "output": out}
+                self.engine.call("set_audio", self.device_set, type="JACK", input=inp, output=out)
+            else:
+                self.config["audio"] = {"type": "default"}
+                self.engine.call("set_audio", self.device_set, type="ALSA",
+                                 input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA)
+            self.save()
+
+        def device_set(self, r):
+            if r.get("ok") and r.get("running"):
+                if r.get("type") == "JACK":
+                    self.say(f"Sound: microphone {r.get('input')}, output {r.get('output')}.")
+                else:
+                    self.say("Sound: Sona's default microphone and speakers.")
+            else:
+                self.error("The sound device could not be opened: " + r.get("error", "not running"))
+
+        # ---------- help ----------
+        def show_help(self):
+            d = Gtk.Dialog(title="Keyboard Help", transient_for=self, modal=True)
+            d.add_button("_Close", Gtk.ResponseType.CLOSE)
+            d.set_default_size(520, 480)
+            tv = Gtk.TextView()
+            tv.set_editable(False)
+            tv.set_cursor_visible(True)
+            tv.set_wrap_mode(Gtk.WrapMode.WORD)
+            tv.get_buffer().set_text(HELP_TEXT)
+            tv.get_buffer().place_cursor(tv.get_buffer().get_start_iter())
+            tv.get_accessible().set_name("Keyboard help")
+            sc = Gtk.ScrolledWindow()
+            sc.add(tv)
+            d.get_content_area().pack_start(sc, True, True, 0)
+            d.show_all()
+            tv.grab_focus()
+            d.run()
+            d.destroy()
+
+        def show_about(self):
+            d = Gtk.MessageDialog(transient_for=self, modal=True,
+                                  message_type=Gtk.MessageType.INFO,
+                                  buttons=Gtk.ButtonsType.CLOSE,
+                                  text=f"SonoBus for Sona {__version__}")
+            d.format_secondary_text(
+                "This window runs SonoBus by Jesse Chappell and the SonoBus "
+                "contributors (sonobus.net, GPL version 3), from Sona's copy "
+                "with a control socket (github.com/chasecichorz/sonobus).")
+            d.run()
+            d.destroy()
+
+        # ---------- menus on lines ----------
+        def group_menu(self, event):
+            if self.selected_group_index() is None:
+                self.popup([("_Add a Group", self.add_group, None, None)], self.groups, event)
+                return
+            self.popup(self.group_actions[:7], self.groups.get_selected_row() or self.groups, event)
+
+        def person_menu(self, event):
+            if not self.selected_person():
+                return
+            self.popup(self.person_actions, self.people.get_selected_row() or self.people, event)
+
+        def on_click(self, lb, event, menu):
+            if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 3:
+                r = lb.get_row_at_y(int(event.y))
+                if r:
+                    lb.select_row(r)
+                    r.grab_focus()
+                    menu(event)
+                return True
+            if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1 and lb is self.groups:
+                self.toggle_join()
+                return True
+            return False
+
+        def on_held(self, gesture, x, y, lb, menu):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            r = lb.get_row_at_y(int(y))
+            if r:
+                lb.select_row(r)
+                r.grab_focus()
+                menu(gesture.get_last_event(gesture.get_current_sequence()))
+
+        # ---------- keys ----------
+        def on_window_key(self, widget, event):
+            key = Gdk.keyval_name(event.keyval)
+            if key == "Escape" and (self.messages.has_focus() or self.chat.has_focus()):
+                r = self.people.get_selected_row() if self.group_name else self.groups.get_selected_row()
+                if r:
+                    r.grab_focus()
+                return True
+            return False
+
+        def on_groups_key(self, widget, event):
+            mods = event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK)
+            key = Gdk.keyval_name(event.keyval)
+            if mods:
+                return False
+            if key in ("Return", "KP_Enter", "space"):
+                self.toggle_join()
+            elif key == "F2":
+                self.edit_group()
+            elif key in ("Delete", "KP_Delete"):
+                self.remove_group()
+            elif key in ("Insert", "KP_Insert"):
+                self.add_group()
+            else:
+                return False
+            return True
+
+        def on_people_key(self, widget, event):
+            ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+            shift = event.state & Gdk.ModifierType.SHIFT_MASK
+            alt = event.state & Gdk.ModifierType.MOD1_MASK
+            key = Gdk.keyval_name(event.keyval)
+            if ctrl and not shift and not alt and key in ("m", "M"):
+                self.toggle_person_mute()
+                return True
+            if ctrl or alt:
+                return False
+            if key in ("Right", "plus", "KP_Add", "equal"):
+                self.nudge_person(VOLUME_STEP)
+            elif key in ("Left", "minus", "KP_Subtract"):
+                self.nudge_person(-VOLUME_STEP)
+            elif key in ("Home", "KP_Home"):
+                self.set_person_volume(100)
+            elif key in ("m", "M"):
+                self.toggle_person_mute()
+            elif key in ("s", "S"):
+                self.toggle_person_solo()
+            elif key in ("b", "B"):
+                self.person_buffer_menu()
+            elif key in ("p", "P"):
+                self.private_message()
+            elif key in ("Return", "KP_Enter"):
+                self.person_menu(None)
+            else:
+                return False
+            return True
+
+    class SonoBusApp(Gtk.Application):
+        def __init__(self):
+            # One window only: starting it again brings the window forward.
+            super().__init__(application_id="org.sona.SonoBus")
+            self.window = None
+
+        def do_activate(self):
+            if self.window is None:
+                self.window = SonoBusWindow(self)
+                self.window.show_all()
+            self.window.present()
+
+    app = SonoBusApp()
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    if len(sys.argv) > 1:
+        print(__doc__)
+        sys.exit(2)
+    sys.exit(run_gui())

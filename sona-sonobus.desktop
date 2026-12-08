@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SonoBus
+GenericName=Play music and talk together over the internet
+Comment=Play music and talk together over the internet with very little delay, in a window made for screen readers
+Exec=sona-sonobus
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Network;
+Keywords=sonobus;jam;band;music;rehearsal;network audio;
