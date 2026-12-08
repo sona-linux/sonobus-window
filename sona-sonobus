@@ -206,7 +206,7 @@ class Engine:
         self.GLib = GLib
         self.on_event = on_event
         self.on_up = on_up          # called once the socket answers
-        self.on_down = on_down      # called with a reason when SonoBus stops
+        self.on_down = on_down      # on_down(reason, can_restart) when SonoBus stops
         self.proc = None
         self.sock = None
         self.watch = None
@@ -232,7 +232,7 @@ class Engine:
                                          env=env, start_new_session=True)
         except OSError as e:
             log.close()
-            self.on_down(f"SonoBus could not be started: {e.strerror}")
+            self.on_down(f"SonoBus could not be started: {e.strerror}", False)
             return
         log.close()
         self.connect_deadline = time.monotonic() + 20
@@ -247,7 +247,7 @@ class Engine:
             s.connect(SOCKET_PATH)
         except OSError:
             if time.monotonic() > self.connect_deadline:
-                self.on_down("SonoBus started but did not answer.")
+                self.on_down("SonoBus started but did not answer.", False)
                 self.stop()
                 return False
             return True    # not listening yet: try again
@@ -324,7 +324,7 @@ class Engine:
         self.waiting.clear()
         if not self.stopping:
             code = self.proc.poll() if self.proc else None
-            self.on_down("SonoBus stopped unexpectedly" + (f" (exit code {code})" if code else "") + ".")
+            self.on_down("SonoBus stopped unexpectedly" + (f" (exit code {code})" if code else "") + ".", True)
 
     def stop(self, wait=3.0):
         """Ask SonoBus to quit (it leaves the group and saves its settings);
@@ -699,17 +699,21 @@ def run_gui():
             self.engine.call("audio", self.check_audio)
             self.engine.call("status", self.got_status)
 
-        def engine_down(self, reason):
+        def forget_group(self):
             self.group_name = ""
             self.joined_index = None
+            self.joining_index = None
             self.peers = []
             self.refresh_groups()
             self.refresh_people()
             self.update_status_line()
+
+        def engine_down(self, reason, can_restart):
+            self.forget_group()
             if self.quitting:
                 return
             self.say(reason)
-            if self.restarts < 3:
+            if can_restart and self.restarts < 3:
                 self.restarts += 1
                 self.say("Starting SonoBus again.", speak=False)
                 GLib.timeout_add_seconds(2, lambda: self.engine.start() and False)
@@ -718,7 +722,7 @@ def run_gui():
             self.say("Restarting SonoBus. You leave the group.")
             self.restarts = 0
             self.engine.stop()
-            self.engine_down("SonoBus stopped.")  # updates the window
+            self.forget_group()
             self.engine.start()
 
         def check_audio(self, r):
