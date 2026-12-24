@@ -210,7 +210,7 @@ def main():
     carol = SonoBus(binary, sounds["carol"], "Carol")
     for s in (asb, carol):
         s.start()
-        s.call("set_audio", type="ALSA", input="PipeWire Sound Server", output="PipeWire Sound Server")
+        check(bool(s.open_audio().get("running")), f"{s.name}'s SonoBus plays through its own PipeWire")
         s.call("connect", server=f"127.0.0.1:{port}", group="h17band", password="secret word",
                username=s.name)
         check(bool(s.wait_event("group_joined", 15, lambda e: e.get("ok"))), f"{s.name} joins the group")
