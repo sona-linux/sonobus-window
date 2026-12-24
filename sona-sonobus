@@ -3,29 +3,35 @@
 
 SonoBus (sonobus.net) sends high-quality, low-delay sound between people
 in a "group". Its own window cannot be read by a screen reader, so this
-window runs SonoBus without its window ("headless", from the fork at
-github.com/chasecichorz/sonobus) and talks to it through SonoBus's
-control socket (doc/control-socket.md in that fork).
+window runs SonoBus without its window ("headless", from Sona's copy at
+github.com/sona-linux/sonobus) and talks to it through SonoBus's control
+socket (doc/control-socket.md in that copy).
 
-The window, from top to bottom (Tab moves between them, like Barnard):
-  Groups: the groups you saved. Enter joins or leaves.
-  People: everyone in the group you are in, with their volume, whether
-    you muted them, and the delay (latency). Left and Right arrows change
-    a person's volume, Control+M mutes them.
-  Your sound: your microphone volume, mute, hearing yourself, recording.
-  Chat: what was written in the group, and a box to write in.
-  Messages: a history of what happened, which is also spoken.
+The window, from top to bottom (Tab moves through it, F6 from part to part,
+Alt+1 to Alt+7 straight to a part):
+  1 Groups: the groups you saved. Enter joins or leaves.
+  2 People: everyone in the group you are in, with their volume, pan and
+    mute. Left and Right change a person's volume, M mutes them, Alt+Enter
+    opens all of their settings.
+  3 Sending: your send quality (Opus or PCM), mono or stereo, muting your
+    sending, your microphone level, hearing yourself and its level.
+  4 Receiving: the volume of everyone, muting everyone, the jitter buffer.
+  5 Metronome and recording.
+  6 Chat: what was written in the group, and a box to write in.
+  7 Messages: a history of what happened, which is also spoken.
 
 Usage:
   sona-sonobus          open the window
   sona-sonobus --help   this text
 
-Saved groups are in ~/.config/sona/sonobus.json (only you can read it,
-because group passwords are in it). SonoBus keeps its own settings
-(microphone volume, buffers, sound device) in ~/.config/sonobus as usual.
+Saved groups and the window's choices are in ~/.config/sona/sonobus.json
+(only you can read it, because group passwords are in it). SonoBus keeps
+its own settings (send quality, microphone level, buffers, the metronome,
+recording, each person's volume, pan and buffer, the sound device) in
+~/.config/sonobus as usual.
 """
 
-__version__ = "1.0"
+__version__ = "2.0"
 
 import json
 import os
@@ -34,6 +40,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 
 CONFIG_DIR = os.path.expanduser("~/.config/sona")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "sonobus.json")
@@ -49,21 +56,43 @@ ENGINE = os.environ.get("SONA_SONOBUS_BIN", "sonobus")
 JACK_LIB = os.environ.get("SONA_SONOBUS_JACK_LIB", "")
 
 DEFAULT_SERVER = "aoo.sonobus.net"
+DEFAULT_PORT = 10998
+LINK_BASE = "http://go.sonobus.net/sblaunch"   # SonoBus's own group links
 # The ALSA device that is PipeWire itself: SonoBus then follows the default
 # microphone and speakers chosen in Sona, like every other program.
 PIPEWIRE_ALSA = "PipeWire Sound Server"
 
 VOLUME_STEP = 10          # percent, for Left and Right
+PAN_STEP = 10             # percent of the way to one side, Shift+Left and Shift+Right
 MIC_STEP = 10
+LEVEL_STEP = 10           # hear myself, everyone, the metronome
+TEMPO_STEP = 5
 BUFFER_CHOICES = [
     ("auto", "Automatic (recommended)"),
     ("auto-increase", "Automatic, only grows"),
     ("initial-auto", "Set automatically once, then fixed"),
+    ("manual:5", "Fixed, 5 milliseconds"),
     ("manual:10", "Fixed, 10 milliseconds"),
     ("manual:20", "Fixed, 20 milliseconds"),
+    ("manual:30", "Fixed, 30 milliseconds"),
     ("manual:40", "Fixed, 40 milliseconds"),
+    ("manual:60", "Fixed, 60 milliseconds"),
     ("manual:80", "Fixed, 80 milliseconds"),
+    ("manual:120", "Fixed, 120 milliseconds"),
     ("manual:160", "Fixed, 160 milliseconds"),
+    ("manual:250", "Fixed, 250 milliseconds"),
+    ("manual:500", "Fixed, 500 milliseconds"),
+]
+CHANNEL_CHOICES = [
+    ("mono", "Mono"),
+    ("stereo", "Stereo"),
+    ("match", "As many channels as my inputs"),
+]
+RECORD_WHAT = [
+    ("mix", "The whole mix, as you hear it"),
+    ("mix-minus-self", "The mix without you"),
+    ("self", "Only you"),
+    ("individual", "Each person in a file of their own"),
 ]
 
 HELP_TEXT = """SonoBus keyboard help
@@ -72,47 +101,94 @@ SonoBus sends sound between people in a group, with very little delay,
 for making music or talking together. Everyone uses the same group name
 (and password, if the group has one) on the same server.
 
-Like Barnard, the window has views. Tab moves to the next one.
-  Groups: the groups you saved.
-  People: everyone in the group you are in.
-  Your sound: microphone volume, mute, hearing yourself, recording.
-  Chat history and the message box.
-  Messages: a read-only history of what happened.
-F10 opens the menus; every action is in them. The Menu key, Shift+F10 or
-a right click on a line opens the actions for that line. Every action
-also has a button you can click.
+The window has seven parts. Tab moves through everything, F6 and
+Shift+F6 go to the next and the previous part, and Alt with a number goes
+straight to one:
+  Alt+1 Groups: the groups you saved.
+  Alt+2 People: everyone in the group you are in.
+  Alt+3 Sending: your send quality, mono or stereo, muting your sending,
+    your microphone level, hearing yourself.
+  Alt+4 Receiving: the volume of everyone, muting everyone, the jitter
+    buffer.
+  Alt+5 Metronome and recording.
+  Alt+6 Chat: the message box (the chat history is just above it).
+  Alt+7 Messages: a read-only history of what happened.
+F10 opens the menus; every action is in them, with its key. The Menu
+key, Shift+F10 or a right click on a line opens the actions for that line.
+Every action also has a button or a control you can click.
 
-Anywhere in the window:
-  Control+N: add a group.
-  Control+J: join the selected group. Control+L: leave the group.
-  Control+Shift+M: mute or unmute your microphone (the others stop
-    hearing you).
-  Control+Shift+Up and Control+Shift+Down: your microphone louder or
-    quieter.
-  Control+Shift+H: hear yourself on or off (monitoring). Use headphones,
-    or the others hear themselves back.
-  Control+R: start or stop recording. Recordings go to Music, SonoBus.
-  Control+T: go to the message box, to write in the chat.
-  Control+I: say where you are: the group, your name and how many people.
-  F1: this help. Control+Q: quit (you leave the group).
-
-In the Groups list:
+Groups:
   Enter: join this group, or leave it if you are in it.
+  Control+J: join the selected group. Control+L: leave the group.
   Insert or Control+N: add a group. F2: change it. Delete: remove it.
+  Control+Shift+N: add a group from a SonoBus link (copy the link first).
+  Control+K: copy the group's link, to send to the others. It has the
+    group's password in it.
+  Control+G: public groups: the groups on a server that anyone may join.
   A group has a name for the list, a server (normally aoo.sonobus.net,
   the free public SonoBus server), the group name everyone uses, the
-  group password (if any), and your name as the others see it.
+  group password (if any), your name as the others see it, and whether
+  it is a public group that anyone on the server can find.
 
-In the People list:
-  Each line says the person, their volume, whether you muted them or
-  only hear them (solo), and the delay to them in milliseconds.
-  Left and Right arrows (or minus and plus): their volume down or up by
-  10 percent. Home: 100 percent.
-  Control+M or M: mute or unmute them (only for you).
+People (the keys work in the People list):
+  Each line says the person, their volume, their pan, and whether you
+  muted them, hear only them (solo) or do not send to them.
+  Left and Right (or minus and plus): their volume down or up by 10
+    percent. Home: 100 percent.
+  Shift+Left and Shift+Right: pan them to the left or the right.
+    Shift+Home: the middle.
+  M or Control+M: mute or unmute them (only for you).
   S: solo (hear only them, and anyone else on solo).
-  B: their buffer. A bigger buffer means fewer dropouts but more delay.
-  Automatic is right almost always.
+  D: send your sound to them, or stop sending it to them.
+  Q: the quality you ask them to send you. Shift+Q: the quality you
+    send them.
+  B: their jitter buffer. R: reset their buffer.
+  L: say their level, delay (latency) and packet loss now.
+    Shift+R: start their packet counts again.
   P: write a private message to them.
+  Alt+Enter or F4: all of their settings in one window.
+
+Sending:
+  Control+Shift+S: your send quality. Opus, in kilobits a second for
+    each channel, uses less of the network and adds a little delay; 96 is
+    a good choice, below that is not recommended. PCM 16, 24 or 32 bit is
+    uncompressed: the least delay, and the most network.
+  Control+Shift+O: send in mono or in stereo.
+  Control+Shift+M: mute or unmute your sending (the others stop hearing
+    you).
+  Control+Shift+Up and Control+Shift+Down: your microphone louder or
+    quieter.
+  Control+Shift+H: hear yourself on or off. Use headphones, or the
+    others hear themselves back.
+  Alt+Shift+Up and Alt+Shift+Down: hear yourself louder or quieter.
+
+Receiving:
+  Control+Shift+E: mute or unmute everyone.
+  Control+Shift+Page Up and Control+Shift+Page Down: everyone louder or
+    quieter.
+  Control+Shift+B: the jitter buffer for people who join from now on,
+    and for everyone now. A bigger buffer means fewer dropouts but more
+    delay. Automatic is right almost always.
+  Control+Shift+R: reset the buffer of everyone on an automatic buffer.
+  F5: say everyone's level, delay and packet loss, and your own levels.
+
+Metronome and recording:
+  Control+Shift+K: the metronome on or off.
+  Alt+Shift+Right and Alt+Shift+Left: the metronome faster or slower.
+  Alt+Shift+Page Up and Alt+Shift+Page Down: the metronome louder or
+    quieter.
+  Control+Shift+T: the others hear your metronome, or only you do.
+  Control+R: start or stop recording. F7: what is recorded, the file
+    format and the folder (normally Music, SonoBus).
+  Control+Shift+F: open the recordings folder.
+
+Anywhere:
+  Control+T: go to the message box, to write in the chat.
+  Control+I: say where you are: the group, your name, how many people,
+    and how you send.
+  F8: the sound device. F9: options (the volume new people start at,
+    a fixed network port).
+  F1: this help. Control+Q: quit (you leave the group).
 
 Chat:
   The chat history can be read with the arrow keys. New messages are
@@ -122,9 +198,15 @@ Chat:
 
 Sound:
   SonoBus uses your default microphone and speakers, the ones chosen in
-  Sona's sound settings. Audio, Sound Device lets you choose devices for
-  SonoBus alone, through JACK, which can be a little faster.
+  Sona's sound settings. F8, the sound device, lets you choose devices
+  for SonoBus alone, through JACK, which can be a little faster, and the
+  buffer size.
   Headphones are best: with speakers, the others may hear themselves.
+
+Your choices are kept: SonoBus keeps your send quality, levels, buffers,
+metronome, recording choices, and each person's volume, pan, buffer and
+the quality you send them. This window keeps your groups and the quality
+you ask each person to send you.
 """
 
 
@@ -155,6 +237,8 @@ def read_config():
                                         for k in ("name", "server", "group", "password", "username"))
             for g in groups):
         return None
+    if not isinstance(data.get("people", {}), dict):
+        data["people"] = {}
     return data
 
 
@@ -182,9 +266,51 @@ def group_text(g, joined=False):
     server = g.get("server") or DEFAULT_SERVER
     where = "the public server" if server.split(":")[0] == DEFAULT_SERVER else server
     text = f"{g['name']}, group {g['group']} on {where}, as {g['username']}"
+    if g.get("public"):
+        text += ", public"
     if joined:
         text += ", joined"
     return text
+
+
+def group_link(g):
+    """SonoBus's own link for a group (what its window copies), which the
+    others can open in SonoBus or add here."""
+    server = g.get("server") or DEFAULT_SERVER
+    if ":" not in server:
+        server += f":{DEFAULT_PORT}"
+    params = [("s", server), ("g", g["group"])]
+    if g.get("password"):
+        params.append(("p", g["password"]))
+    if g.get("public"):
+        params.append(("public", "1"))
+    return LINK_BASE + "?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+def parse_group_link(text):
+    """A group from a SonoBus link (http://go.sonobus.net/sblaunch?s=...&g=...,
+    or sonobus://host:port/?g=...), or None."""
+    text = (text or "").strip()
+    for word in text.split():
+        if "sblaunch" in word or word.startswith("sonobus://"):
+            text = word
+            break
+    try:
+        u = urllib.parse.urlparse(text)
+    except ValueError:
+        return None
+    q = urllib.parse.parse_qs(u.query)
+    group = (q.get("g") or [""])[0]
+    if not group:
+        return None
+    if u.scheme == "sonobus":
+        server = u.netloc
+    else:
+        server = (q.get("s") or [DEFAULT_SERVER])[0]
+    if server.endswith(f":{DEFAULT_PORT}") and server.split(":")[0] == DEFAULT_SERVER:
+        server = DEFAULT_SERVER
+    return {"name": group, "group": group, "password": (q.get("p") or [""])[0],
+            "server": server or DEFAULT_SERVER, "public": (q.get("public") or ["0"])[0] == "1"}
 
 
 def duration_text(seconds):
@@ -193,6 +319,65 @@ def duration_text(seconds):
     if m == 0:
         return f"{s} second{'s' if s != 1 else ''}"
     return f"{m} minute{'s' if m != 1 else ''} {s} second{'s' if s != 1 else ''}"
+
+
+# ---------- how things are said ----------
+
+def quality_text(fmt):
+    """A send quality from "formats", in words."""
+    if not fmt:
+        return "unknown"
+    if fmt.get("codec") == "opus":
+        text = f"Opus, {fmt.get('kbps')} kilobits per channel"
+        if fmt.get("recommended") is False:
+            text += " (not recommended)"
+        return text
+    bits = fmt.get("bits")
+    return f"PCM {bits} bit{' float' if fmt.get('float') else ''}, uncompressed"
+
+
+def quality_name_text(name, formats):
+    """A quality by the name SonoBus gives it ("96 kbps/ch"), in words."""
+    for f in formats:
+        if f.get("name") == name:
+            return quality_text(f)
+    return name or "unknown"
+
+
+def pan_text(pan):
+    pct = int(round((pan or 0) * 100))
+    if pct == 0:
+        return "center"
+    return f"{'left' if pct < 0 else 'right'} {abs(pct)}"
+
+
+def level_text(db):
+    if db is None or db <= -99:
+        return "silent"
+    return f"{int(round(db))} dB"
+
+
+def loss_text(p):
+    loss = p.get("packet_loss_percent")
+    if not loss:
+        return "no packets lost"
+    return f"packet loss {loss:.1f} percent"
+
+
+def live_text(p, formats):
+    """What is said for a person when asked: level, delay, packet loss."""
+    text = f"{p['name']}: level {level_text(p.get('level_db'))}"
+    lat = p.get("latency_ms")
+    if lat and not p.get("latency_estimated"):
+        text += f", delay {int(round(lat))} milliseconds"
+    elif lat:
+        text += f", delay about {int(round(lat))} milliseconds"
+    else:
+        text += ", delay not known yet"
+    text += ", " + loss_text(p)
+    if p.get("incoming_quality"):
+        text += ", receiving " + quality_name_text(p["incoming_quality"], formats)
+    return text + "."
 
 
 # ---------- SonoBus itself ----------
@@ -215,6 +400,7 @@ class Engine:
         self.waiting = {}           # id -> callback
         self.connect_deadline = 0
         self.stopping = False
+        self.started_once = False
 
     def start(self):
         os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
@@ -224,7 +410,10 @@ class Engine:
             env["LD_LIBRARY_PATH"] = JACK_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
             # ask PipeWire for small blocks while SonoBus runs, for less delay
             env.setdefault("PIPEWIRE_LATENCY", "256/48000")
-        log = open(os.path.join(CACHE_DIR, "sonobus.log"), "w")
+        # a new log for each window; a SonoBus started again after a crash
+        # adds to it, so what went wrong is still there
+        log = open(os.path.join(CACHE_DIR, "sonobus.log"), "a" if self.started_once else "w")
+        self.started_once = True
         self.stopping = False
         try:
             self.proc = subprocess.Popen([ENGINE, "--headless", "--control-socket", SOCKET_PATH],
@@ -263,7 +452,8 @@ class Engine:
             data = self.sock.recv(65536)
         except BlockingIOError:
             return True
-        except OSError:
+        except OSError as e:
+            print(f"sona-sonobus: reading from SonoBus failed: {e}", file=sys.stderr, flush=True)
             data = b""
         if not data:
             self.watch = None
@@ -313,6 +503,8 @@ class Engine:
 
     def gone(self):
         """The connection closed: SonoBus quit or crashed."""
+        print(f"sona-sonobus: the connection to SonoBus closed (stopping={self.stopping}, "
+              f"exit code {self.proc.poll() if self.proc else None})", file=sys.stderr, flush=True)
         if self.watch is not None:
             self.GLib.source_remove(self.watch)
             self.watch = None
@@ -359,28 +551,48 @@ class Engine:
 def run_gui():
     import gi
     gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
     from gi.repository import Gtk, Gdk, GLib, GObject
+
+    def own_letter_keys(lb):
+        """Linda searches a GTK 3 list box by first letter itself and takes
+        every letter typed on its items, so the People list's letter keys
+        (M, S, D, Q, B, R, L, P) would never arrive while Linda runs. With
+        the plain role "list" Linda reads the list the same and leaves the
+        letters alone (as in Virtual Cables and Sona Studio)."""
+        try:
+            gi.require_version("Atk", "1.0")
+            from gi.repository import Atk
+            lb.get_accessible().set_role(Atk.Role.LIST)
+        except (ImportError, ValueError):
+            pass
+        return lb
 
     class SonoBusWindow(Gtk.ApplicationWindow):
         def __init__(self, app):
             super().__init__(application=app, title="SonoBus")
-            self.set_default_size(640, 720)
+            self.set_default_size(760, 900)
             self.announce_ok = self.can_announce()
             cfg = read_config()
             self.config_unreadable = cfg is None
             self.config = cfg or {}
             self.config.setdefault("groups", [])
+            self.config.setdefault("people", {})
             self.joined_index = None      # which saved group we are in (or None)
             self.joining_index = None
             self.group_name = ""          # the group SonoBus says we are in
             self.username = ""
             self.status = {}
+            self.formats = []             # the send qualities SonoBus offers
             self.peers = []               # the last "peers" answer
-            self.person_rows = {}         # name -> (row, label)
-            self.shown_latency = {}       # name -> latency in the line now
+            self.person_rows = {}         # name -> row
+            self.asked = set()            # people we asked for their saved quality
             self.chat_to = ""             # private message to (empty: everyone)
             self.restarts = 0
             self.quitting = False
+            self.updating = False         # True while controls follow SonoBus
+            self.public_dialog = None     # the Public Groups window, while open
+            self.person_dialog = None     # the settings of one person, while open
             # Just after joining, the people already in the group arrive one
             # by one. They are said together ("Here: ...") once, not each as
             # "joined".
@@ -388,20 +600,23 @@ def run_gui():
 
             accel = Gtk.AccelGroup()
             self.add_accel_group(accel)
-            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            self.add(vbox)
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.add(outer)
 
             # Menus: F10 opens them, like Barnard's.
             menubar = Gtk.MenuBar()
-            vbox.pack_start(menubar, False, False, 0)
+            outer.pack_start(menubar, False, False, 0)
             self.group_actions = [
-                ("_Join or Leave Selected Group", self.toggle_join, "Return", None),
+                ("J_oin or Leave Selected Group", self.toggle_join, "Return", None),
                 ("_Join Selected Group", self.join_selected, "<Control>j", accel),
                 ("_Leave the Group", self.leave_group, "<Control>l", accel),
                 (None, None, None, None),
                 ("_Add a Group", self.add_group, "<Control>n", accel),
+                ("Add a Group from a Lin_k", self.add_group_from_link, "<Control><Shift>n", accel),
                 ("_Change Group", self.edit_group, "F2", None),
                 ("_Remove Group", self.remove_group, "Delete", None),
+                ("Cop_y the Group's Link", self.copy_link, "<Control>k", accel),
+                ("_Public Groups...", self.public_groups, "<Control>g", accel),
                 (None, None, None, None),
                 ("_Quit", self.quit_window, "<Control>q", accel),
             ]
@@ -409,30 +624,70 @@ def run_gui():
                 ("_Louder", lambda: self.nudge_person(VOLUME_STEP), "Right", None),
                 ("_Quieter", lambda: self.nudge_person(-VOLUME_STEP), "Left", None),
                 ("Volume _100 Percent", lambda: self.set_person_volume(100), "Home", None),
+                ("Pan Le_ft", lambda: self.nudge_pan(-PAN_STEP), "<Shift>Left", None),
+                ("Pan R_ight", lambda: self.nudge_pan(PAN_STEP), "<Shift>Right", None),
+                ("Pan to the Mi_ddle", lambda: self.set_person_pan(0), "<Shift>Home", None),
                 ("_Mute or Unmute", self.toggle_person_mute, "<Control>m", None),
                 ("_Solo On or Off", self.toggle_person_solo, "s", None),
+                ("Send My Sound to Them, On or _Off", self.toggle_person_sending, "d", None),
+                ("Quality They Send M_e...", self.person_receive_quality_menu, "q", None),
+                ("Quality I Send _Them...", self.person_send_quality_menu, "<Shift>q", None),
                 ("_Buffer...", self.person_buffer_menu, "b", None),
+                ("_Reset Their Buffer", self.reset_person_buffer, "r", None),
+                ("Say Level, Dela_y and Packet Loss", self.say_person, "l", None),
+                ("Start Packet Counts _Again", self.reset_person_stats, "<Shift>r", None),
                 ("_Private Message...", self.private_message, "p", None),
+                ("All Settin_gs...", self.person_settings, "F4", accel),
             ]
-            self.audio_actions = [
-                ("_Mute My Microphone, On or Off", self.toggle_mic_mute, "<Control><Shift>m", accel),
+            self.sending_actions = [
+                ("Send _Quality...", self.send_quality_menu, "<Control><Shift>s", accel),
+                ("_Mono or Stereo...", self.channels_menu, "<Control><Shift>o", accel),
+                ("Mute My _Sending, On or Off", self.toggle_send_mute, "<Control><Shift>m", accel),
                 ("Microphone _Louder", lambda: self.nudge_mic(MIC_STEP), "<Control><Shift>Up", accel),
-                ("Microphone _Quieter", lambda: self.nudge_mic(-MIC_STEP), "<Control><Shift>Down", accel),
+                ("Microphone Q_uieter", lambda: self.nudge_mic(-MIC_STEP), "<Control><Shift>Down", accel),
                 ("_Hear Myself, On or Off", self.toggle_monitor, "<Control><Shift>h", accel),
+                ("Hear Myself Lou_der", lambda: self.nudge_monitor(LEVEL_STEP), "<Alt><Shift>Up", accel),
+                ("Hear Myself Quiet_er", lambda: self.nudge_monitor(-LEVEL_STEP), "<Alt><Shift>Down", accel),
+            ]
+            self.receiving_actions = [
+                ("Mute _Everyone, On or Off", self.toggle_mute_all, "<Control><Shift>e", accel),
+                ("Everyone _Louder", lambda: self.nudge_output(LEVEL_STEP), "<Control><Shift>Page_Up", accel),
+                ("Everyone _Quieter", lambda: self.nudge_output(-LEVEL_STEP), "<Control><Shift>Page_Down", accel),
+                ("_Buffer for People Who Join...", self.default_buffer_menu, "<Control><Shift>b", accel),
+                ("_Reset Everyone's Buffer", self.reset_all_buffers, "<Control><Shift>r", accel),
+                ("_Say Everyone's Levels", self.say_levels, "F5", accel),
+            ]
+            self.tools_actions = [
+                ("_Metronome On or Off", self.toggle_metronome, "<Control><Shift>k", accel),
+                ("Metronome _Faster", lambda: self.nudge_tempo(TEMPO_STEP), "<Alt><Shift>Right", accel),
+                ("Metronome _Slower", lambda: self.nudge_tempo(-TEMPO_STEP), "<Alt><Shift>Left", accel),
+                ("Metronome _Louder", lambda: self.nudge_met_level(LEVEL_STEP), "<Alt><Shift>Page_Up", accel),
+                ("Metronome _Quieter", lambda: self.nudge_met_level(-LEVEL_STEP), "<Alt><Shift>Page_Down", accel),
+                ("Se_nd the Metronome to the Others, On or Off", self.toggle_met_send, "<Control><Shift>t", accel),
                 (None, None, None, None),
                 ("_Record, Start or Stop", self.toggle_record, "<Control>r", accel),
-                ("Open the Recordings _Folder", self.open_recordings, None, None),
+                ("Recording _Options...", self.recording_options, "F7", accel),
+                ("Open the Recordings Fol_der", self.open_recordings, "<Control><Shift>f", accel),
                 (None, None, None, None),
-                ("Default _Buffer for Everyone...", self.default_buffer_menu, None, None),
-                ("Sound _Device...", self.choose_device, None, None),
+                ("So_und Device...", self.choose_device, "F8", accel),
+                ("Op_tions...", self.options_dialog, "F9", accel),
                 (None, None, None, None),
                 ("_Where Am I", self.where_am_i, "<Control>i", accel),
-                ("Go to the _Message Box", self.focus_chat, "<Control>t", accel),
-                ("Res_tart SonoBus", self.restart_engine, None, None),
+                ("Go to the Message _Box", self.focus_chat, "<Control>t", accel),
+                ("Rest_art SonoBus", self.restart_engine, None, None),
             ]
             menubar.append(self.make_menu("_Group", self.group_actions))
             menubar.append(self.make_menu("_Person", self.person_actions))
-            menubar.append(self.make_menu("_Audio", self.audio_actions))
+            menubar.append(self.make_menu("_Sending", self.sending_actions))
+            menubar.append(self.make_menu("_Receiving", self.receiving_actions))
+            menubar.append(self.make_menu("_Tools", self.tools_actions))
+            view_items = [(label, lambda n=n: self.go_section(n - 1), f"<Alt>{n}", accel)
+                          for n, label in enumerate(["_Groups", "_People", "_Sending", "_Receiving",
+                                                     "_Metronome and Recording", "_Chat", "M_essages"], 1)]
+            view_items += [(None, None, None, None),
+                           ("_Next Part", lambda: self.next_section(1), "F6", accel),
+                           ("Pre_vious Part", lambda: self.next_section(-1), "<Shift>F6", accel)]
+            menubar.append(self.make_menu("_View", view_items))
             menubar.append(self.make_menu("_Help", [
                 ("_Keyboard Help", self.show_help, "F1", accel),
                 ("_About", self.show_about, None, None),
@@ -442,78 +697,125 @@ def run_gui():
             self.status_label = Gtk.Label(xalign=0)
             self.status_label.set_margin_start(6)
             self.status_label.set_line_wrap(True)
-            vbox.pack_start(self.status_label, False, False, 2)
+            outer.pack_start(self.status_label, False, False, 2)
 
-            # View 1: saved groups.
-            vbox.pack_start(self.heading("Groups"), False, False, 0)
+            # Everything else scrolls, so every control can be seen on a
+            # small screen too.
+            scroller = Gtk.ScrolledWindow()
+            scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            outer.pack_start(scroller, True, True, 0)
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vbox.set_focus_vadjustment(scroller.get_vadjustment())
+            scroller.add(vbox)
+            self.sections = []            # (name, box, what gets the keyboard)
+
+            # 1: saved groups.
+            box = self.section(vbox, "Groups")
             self.groups = self.make_list("Groups", self.on_groups_key, self.group_menu)
-            gscroll = self.scrolled(self.groups, 110)
-            vbox.pack_start(gscroll, True, True, 0)
-            gbuttons = self.button_row([
+            box.pack_start(self.scrolled(self.groups, 100), True, True, 0)
+            box.pack_start(self.button_row([
                 ("Join", self.join_selected), ("Leave", self.leave_group),
-                ("Add Group", self.add_group), ("Change", self.edit_group),
-                ("Remove", self.remove_group)])
-            vbox.pack_start(gbuttons, False, False, 0)
+                ("Add Group", self.add_group), ("Add from Link", self.add_group_from_link),
+                ("Change", self.edit_group), ("Remove", self.remove_group),
+                ("Copy Link", self.copy_link), ("Public Groups", self.public_groups)]), False, False, 0)
+            self.sections.append(("Groups", box, self.focus_groups))
 
-            # View 2: people in the group.
-            vbox.pack_start(self.heading("People"), False, False, 0)
-            self.people = self.make_list("People", self.on_people_key, self.person_menu)
-            pscroll = self.scrolled(self.people, 140)
-            vbox.pack_start(pscroll, True, True, 0)
-            pbuttons = self.button_row([
+            # 2: people in the group.
+            box = self.section(vbox, "People")
+            self.people = own_letter_keys(self.make_list("People", self.on_people_key, self.person_menu))
+            box.pack_start(self.scrolled(self.people, 130), True, True, 0)
+            box.pack_start(self.button_row([
                 ("Quieter", lambda: self.nudge_person(-VOLUME_STEP)),
                 ("Louder", lambda: self.nudge_person(VOLUME_STEP)),
-                ("Mute or Unmute", self.toggle_person_mute),
+                ("Pan Left", lambda: self.nudge_pan(-PAN_STEP)),
+                ("Pan Right", lambda: self.nudge_pan(PAN_STEP)),
+                ("Mute", self.toggle_person_mute),
                 ("Solo", self.toggle_person_solo),
+                ("Send to Them", self.toggle_person_sending)]), False, False, 0)
+            box.pack_start(self.button_row([
+                ("Quality They Send Me", self.person_receive_quality_menu),
+                ("Quality I Send Them", self.person_send_quality_menu),
                 ("Buffer", self.person_buffer_menu),
-                ("Private Message", self.private_message)])
-            vbox.pack_start(pbuttons, False, False, 0)
+                ("Reset Buffer", self.reset_person_buffer),
+                ("Say Levels", self.say_person),
+                ("Private Message", self.private_message),
+                ("All Settings", self.person_settings)]), False, False, 0)
+            # what is measured now for the selected person (only shown; L says it)
+            self.live_label = Gtk.Label(xalign=0)
+            self.live_label.set_margin_start(6)
+            self.live_label.set_line_wrap(True)
+            box.pack_start(self.live_label, False, False, 0)
+            self.sections.append(("People", box, self.focus_people))
 
-            # View 3: your own sound.
-            vbox.pack_start(self.heading("Your sound"), False, False, 0)
-            mine = Gtk.Box(spacing=6)
-            mine.set_margin_start(6)
-            mic_label = Gtk.Label.new_with_mnemonic("Microphone _volume:")
-            mine.pack_start(mic_label, False, False, 0)
-            adj = Gtk.Adjustment(value=100, lower=0, upper=400,
-                                 step_increment=MIC_STEP, page_increment=50)
-            self.mic_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
-            self.mic_scale.set_digits(0)
-            self.mic_scale.set_hexpand(True)
-            self.mic_scale.set_value_pos(Gtk.PositionType.RIGHT)
-            self.mic_scale.get_accessible().set_name("Microphone volume, percent")
-            mic_label.set_mnemonic_widget(self.mic_scale)
-            self.mic_handler = self.mic_scale.connect("value-changed", self.mic_scale_moved)
-            mine.pack_start(self.mic_scale, True, True, 0)
-            vbox.pack_start(mine, False, False, 0)
-            toggles = Gtk.Box(spacing=6)
-            toggles.set_margin_start(6)
-            self.mic_mute = Gtk.CheckButton.new_with_mnemonic("Mute my mi_crophone")
-            self.mic_mute_handler = self.mic_mute.connect("toggled", lambda w: self.set_mic_mute(w.get_active()))
-            self.monitor = Gtk.CheckButton.new_with_mnemonic("_Hear myself")
-            self.monitor_handler = self.monitor.connect("toggled", lambda w: self.set_monitor(w.get_active()))
-            self.record = Gtk.ToggleButton.new_with_mnemonic("_Record")
+            # 3: what you send.
+            box = self.section(vbox, "Sending")
+            row = self.hrow(box)
+            self.quality_button = self.button("Send quality", self.send_quality_menu,
+                                              "Control+Shift+S", row, pass_widget=True)
+            self.channels_button = self.button("Mono or stereo", self.channels_menu,
+                                               "Control+Shift+O", row, pass_widget=True)
+            self.send_mute = self.check("Mute my sending (the others do not hear me)",
+                                        lambda on: self.set_send_mute(on), "Control+Shift+M", row)
+            row = self.hrow(box)
+            self.mic_scale = self.scale(row, "Microphone level, percent", 0, 400, MIC_STEP,
+                                        self.mic_scale_moved, "Control+Shift+Up and Down")
+            row = self.hrow(box)
+            self.monitor = self.check("Hear myself", lambda on: self.set_monitor(on),
+                                      "Control+Shift+H", row)
+            self.monitor_scale = self.scale(row, "Hear myself level, percent", 0, 100, LEVEL_STEP,
+                                            self.monitor_scale_moved, "Alt+Shift+Up and Down")
+            self.sections.append(("Sending", box, lambda: self.quality_button.grab_focus()))
+
+            # 4: what you receive.
+            box = self.section(vbox, "Receiving")
+            row = self.hrow(box)
+            self.output_scale = self.scale(row, "Volume of everyone, percent", 0, 200, LEVEL_STEP,
+                                           self.output_scale_moved, "Control+Shift+Page Up and Page Down")
+            self.mute_all = self.check("Mute everyone", lambda on: self.set_mute_all(on),
+                                       "Control+Shift+E", row)
+            row = self.hrow(box)
+            self.default_buffer_button = self.button("Buffer for people who join", self.default_buffer_menu,
+                                                     "Control+Shift+B", row, pass_widget=True)
+            self.button("Reset everyone's buffer", self.reset_all_buffers, "Control+Shift+R", row)
+            self.button("Say everyone's levels", self.say_levels, "F5", row)
+            self.sections.append(("Receiving", box, lambda: self.output_scale.grab_focus()))
+
+            # 5: metronome and recording.
+            box = self.section(vbox, "Metronome and recording")
+            row = self.hrow(box)
+            self.met_on = self.check("Metronome", lambda on: self.set_metronome(on=on),
+                                     "Control+Shift+K", row)
+            self.tempo_spin = self.spin(row, "Tempo, beats a minute", 10, 400, TEMPO_STEP,
+                                        lambda v: self.set_metronome(tempo=v), "Alt+Shift+Right and Left")
+            row = self.hrow(box)
+            self.met_scale = self.scale(row, "Metronome level, percent", 0, 100, LEVEL_STEP,
+                                        lambda v: self.set_metronome(level=v / 100.0),
+                                        "Alt+Shift+Page Up and Page Down")
+            self.met_send = self.check("The others hear my metronome", lambda on: self.set_metronome(send=on),
+                                       "Control+Shift+T", row)
+            row = self.hrow(box)
+            self.record = Gtk.ToggleButton(label="Record")
+            self.record.set_tooltip_text("Control+R")
             self.record_handler = self.record.connect("toggled", lambda w: self.set_recording(w.get_active()))
-            buf = Gtk.Button.new_with_mnemonic("Default _buffer...")
-            buf.connect("clicked", lambda w: self.default_buffer_menu(widget=w))
-            dev = Gtk.Button.new_with_mnemonic("Sound _device...")
-            dev.connect("clicked", lambda w: self.choose_device())
-            for w in (self.mic_mute, self.monitor, self.record, buf, dev):
-                toggles.pack_start(w, False, False, 0)
-            vbox.pack_start(toggles, False, False, 0)
+            row.pack_start(self.record, False, False, 0)
+            self.rec_options_button = self.button("Recording options", self.recording_options, "F7", row)
+            self.button("Open the recordings folder", self.open_recordings, "Control+Shift+F", row)
+            row = self.hrow(box)
+            self.button("Sound device", self.choose_device, "F8", row)
+            self.button("Options", self.options_dialog, "F9", row)
+            self.sections.append(("Metronome and recording", box, lambda: self.met_on.grab_focus()))
 
-            # View 4: chat.
-            vbox.pack_start(self.heading("Chat"), False, False, 0)
+            # 6: chat.
+            box = self.section(vbox, "Chat")
             self.chat = Gtk.TextView()
             self.chat.set_editable(False)
             self.chat.set_cursor_visible(True)
             self.chat.set_wrap_mode(Gtk.WrapMode.WORD)
             self.chat.get_accessible().set_name("Chat history")
-            cscroll = self.scrolled(self.chat, 100)
-            vbox.pack_start(cscroll, True, True, 0)
+            box.pack_start(self.scrolled(self.chat, 100), True, True, 0)
             send_box = Gtk.Box(spacing=6)
             send_box.set_margin_start(6)
-            self.to_label = Gtk.Label.new_with_mnemonic("Message to _everyone:")
+            self.to_label = Gtk.Label(label="Message to everyone:")
             send_box.pack_start(self.to_label, False, False, 0)
             self.entry = Gtk.Entry()
             self.entry.set_hexpand(True)
@@ -522,27 +824,29 @@ def run_gui():
             self.entry.connect("activate", lambda w: self.send_chat())
             self.entry.connect("key-press-event", self.on_entry_key)
             send_box.pack_start(self.entry, True, True, 0)
-            send = Gtk.Button.new_with_mnemonic("_Send")
+            send = Gtk.Button(label="Send")
             send.connect("clicked", lambda w: self.send_chat())
             send_box.pack_start(send, False, False, 0)
-            vbox.pack_start(send_box, False, False, 0)
+            box.pack_start(send_box, False, False, 0)
+            self.sections.append(("Chat", box, lambda: self.entry.grab_focus()))
 
-            # View 5: messages.
+            # 7: messages.
+            box = self.section(vbox, "Messages")
             self.messages = Gtk.TextView()
             self.messages.set_editable(False)
             self.messages.set_cursor_visible(True)
             self.messages.set_wrap_mode(Gtk.WrapMode.WORD)
             self.messages.get_accessible().set_name("Messages")
-            mscroll = self.scrolled(self.messages, 80)
-            vbox.pack_start(mscroll, False, True, 0)
+            box.pack_start(self.scrolled(self.messages, 80), False, True, 0)
+            self.sections.append(("Messages", box, lambda: self.messages.grab_focus()))
 
-            vbox.set_focus_chain([gscroll, pscroll, mine, toggles, cscroll, send_box, mscroll])
             self.connect("key-press-event", self.on_window_key)
             self.connect("delete-event", self.on_delete)
 
             self.engine = Engine(GLib, self.on_event, self.engine_up, self.engine_down)
             self.refresh_groups(take_focus=True)
             self.refresh_people()
+            self.update_controls()
             self.update_status_line()
             if self.config_unreadable:
                 self.say("The saved groups file could not be read. It is kept as it is "
@@ -553,12 +857,69 @@ def run_gui():
             GLib.timeout_add_seconds(2, self.poll)
 
         # ---------- building ----------
-        def heading(self, text):
+        def section(self, parent, name):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
             lab = Gtk.Label(xalign=0)
-            lab.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
+            lab.set_markup(f"<b>{GLib.markup_escape_text(name)}</b>")
             lab.set_margin_start(6)
-            lab.set_margin_top(4)
-            return lab
+            lab.set_margin_top(6)
+            box.pack_start(lab, False, False, 0)
+            parent.pack_start(box, name in ("Groups", "People", "Chat"), True, 0)
+            return box
+
+        def hrow(self, box):
+            row = Gtk.Box(spacing=8)
+            row.set_margin_start(6)
+            row.set_margin_end(6)
+            box.pack_start(row, False, False, 0)
+            return row
+
+        def button(self, label, cb, key, row, pass_widget=False):
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(key)
+            if pass_widget:
+                b.connect("clicked", lambda w: cb(widget=w))
+            else:
+                b.connect("clicked", lambda w: cb())
+            row.pack_start(b, False, False, 0)
+            return b
+
+        def check(self, label, cb, key, row):
+            c = Gtk.CheckButton(label=label)
+            c.set_tooltip_text(key)
+            c.connect("toggled", lambda w: None if self.updating else cb(w.get_active()))
+            row.pack_start(c, False, False, 0)
+            return c
+
+        def scale(self, row, name, lower, upper, step, cb, key):
+            lab = Gtk.Label(label=name.split(",")[0] + ":")
+            row.pack_start(lab, False, False, 0)
+            adj = Gtk.Adjustment(value=lower, lower=lower, upper=upper,
+                                 step_increment=step, page_increment=step * 5)
+            s = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
+            s.set_digits(0)
+            s.set_hexpand(True)
+            s.set_size_request(160, -1)
+            s.set_value_pos(Gtk.PositionType.RIGHT)
+            s.get_accessible().set_name(name)
+            s.set_tooltip_text(key)
+            lab.set_mnemonic_widget(s)
+            s.connect("value-changed", lambda w: None if self.updating else cb(int(round(w.get_value()))))
+            row.pack_start(s, True, True, 0)
+            return s
+
+        def spin(self, row, name, lower, upper, step, cb, key):
+            lab = Gtk.Label(label=name.split(",")[0] + ":")
+            row.pack_start(lab, False, False, 0)
+            adj = Gtk.Adjustment(value=120, lower=lower, upper=upper,
+                                 step_increment=1, page_increment=step * 2)
+            s = Gtk.SpinButton(adjustment=adj, climb_rate=1, digits=0)
+            s.get_accessible().set_name(name)
+            s.set_tooltip_text(key)
+            lab.set_mnemonic_widget(s)
+            s.connect("value-changed", lambda w: None if self.updating else cb(int(w.get_value())))
+            row.pack_start(s, False, False, 0)
+            return s
 
         def scrolled(self, widget, height):
             sc = Gtk.ScrolledWindow()
@@ -575,6 +936,8 @@ def run_gui():
             lb.connect("popup-menu", lambda w: menu(None) or True)
             lb.connect("button-press-event", lambda w, e: self.on_click(w, e, menu))
             lb.connect("row-activated", lambda w, r: None)
+            lb.connect("row-selected", lambda w, r: self.update_live_label()
+                       if w is getattr(self, "people", None) else None)
             # On a touchscreen, a finger held on a line is the right click.
             hold = Gtk.GestureLongPress.new(lb)
             hold.set_touch_only(True)
@@ -584,14 +947,18 @@ def run_gui():
 
         def button_row(self, items):
             """Buttons for the mouse and touch. They never take the keyboard
-            focus, so Tab goes from view to view as before; every one of
-            them is also in the menus with its key."""
-            box = Gtk.Box(spacing=4)
+            focus, so Tab goes on to the next control; every one of them is
+            also in the menus with its key."""
+            box = Gtk.FlowBox()
+            box.set_selection_mode(Gtk.SelectionMode.NONE)
+            box.set_can_focus(False)
             box.set_margin_start(6)
+            box.set_max_children_per_line(8)
             for label, cb in items:
                 b = Gtk.Button(label=label, can_focus=False)
                 b.connect("clicked", lambda w, f=cb: self.run_action(f))
-                box.pack_start(b, False, False, 0)
+                box.add(b)
+                b.get_parent().set_can_focus(False)
             return box
 
         def make_menu(self, title, items):
@@ -626,13 +993,41 @@ def run_gui():
                 mi = Gtk.MenuItem.new_with_mnemonic(label)
                 mi.connect("activate", lambda w, f=cb: GLib.idle_add(self.run_action, f))
                 menu.append(mi)
+            self.show_menu(menu, widget, event)
+            menu.select_first(False)
+
+        def show_menu(self, menu, widget, event):
             menu.attach_to_widget(widget, None)
             menu.show_all()
             if event is not None:
                 menu.popup_at_pointer(event)
             else:
                 menu.popup_at_widget(widget, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
-            menu.select_first(False)
+
+        def choice_menu(self, choices, current, apply, widget, event=None):
+            """A menu of choices, the one in use checked and selected; Enter
+            on another one uses it."""
+            menu = Gtk.Menu()
+            prev = None
+            now = None
+            for value, label in choices:
+                mi = Gtk.RadioMenuItem.new_with_label_from_widget(prev, label)
+                prev = mi
+                if value == current:
+                    mi.set_active(True)
+                    now = mi
+                mi.connect("activate", lambda w, v=value: w.get_active() and GLib.idle_add(
+                    lambda: apply(v) and False))
+                menu.append(mi)
+            if now is None and prev is not None:
+                # nothing is in use: no item looks chosen
+                for mi in menu.get_children():
+                    mi.set_inconsistent(True)
+            self.show_menu(menu, widget or self, event)
+            if now is not None:
+                menu.select_item(now)
+            else:
+                menu.select_first(False)
 
         def row(self, text, **attrs):
             r = Gtk.ListBoxRow()
@@ -651,6 +1046,29 @@ def run_gui():
             r.label.set_text(text)
             r.get_accessible().set_name(text)
 
+        # ---------- parts of the window ----------
+        def focus_groups(self):
+            (self.groups.get_selected_row() or self.groups).grab_focus()
+
+        def focus_people(self):
+            (self.people.get_selected_row() or self.people).grab_focus()
+
+        def go_section(self, i):
+            name, _box, focus = self.sections[i]
+            focus()
+
+        def current_section(self):
+            w = self.get_focus()
+            for i, (_name, box, _focus) in enumerate(self.sections):
+                if w is not None and (w is box or w.is_ancestor(box)):
+                    return i
+            return -1
+
+        def next_section(self, delta):
+            i = self.current_section()
+            n = len(self.sections)
+            self.go_section((i + delta) % n if i >= 0 else (0 if delta > 0 else n - 1))
+
         # ---------- speaking ----------
         def say(self, text, speak=True):
             """Add a line to Messages, and have the screen reader say it."""
@@ -658,8 +1076,9 @@ def run_gui():
             if buf.get_char_count():
                 buf.insert(buf.get_end_iter(), "\n")
             buf.insert(buf.get_end_iter(), text)
-            buf.place_cursor(buf.get_end_iter())
-            self.messages.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+            if not self.messages.has_focus():
+                buf.place_cursor(buf.get_end_iter())
+                self.messages.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
             if speak:
                 self.speak(text)
 
@@ -696,14 +1115,21 @@ def run_gui():
         # ---------- SonoBus starting and stopping ----------
         def engine_up(self):
             self.say("SonoBus is ready.", speak=False)
+            self.engine.call("formats", self.got_formats)
             self.engine.call("audio", self.check_audio)
             self.engine.call("status", self.got_status)
+
+        def got_formats(self, r):
+            if r.get("ok"):
+                self.formats = r.get("formats", [])
+                self.update_controls()
 
         def forget_group(self):
             self.group_name = ""
             self.joined_index = None
             self.joining_index = None
             self.peers = []
+            self.asked.clear()
             self.refresh_groups()
             self.refresh_people()
             self.update_status_line()
@@ -732,16 +1158,17 @@ def run_gui():
             if not r.get("ok"):
                 return
             want = self.config.get("audio") or {}
+            extra = {"buffer_size": want["buffer_size"]} if want.get("buffer_size") else {}
             if want.get("type") == "JACK" and want.get("input") and want.get("output"):
                 if not (r.get("type") == "JACK" and r.get("input") == want["input"]
                         and r.get("output") == want["output"] and r.get("running")):
                     self.engine.call("set_audio", self.audio_set, type="JACK",
-                                     input=want["input"], output=want["output"])
+                                     input=want["input"], output=want["output"], **extra)
                 return
             if not (r.get("type") == "ALSA" and r.get("input") == PIPEWIRE_ALSA
                     and r.get("output") == PIPEWIRE_ALSA and r.get("running")):
                 self.engine.call("set_audio", self.audio_set, type="ALSA",
-                                 input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA)
+                                 input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA, **extra)
 
         def audio_set(self, r):
             if not r.get("ok"):
@@ -768,6 +1195,8 @@ def run_gui():
                     self.joining_index = None
                     self.error("Could not connect to the server: " + (ev.get("error") or "no answer"))
                     self.refresh_groups()
+                elif self.public_dialog is not None:
+                    self.public_dialog.refresh()
             elif name == "renamed":
                 self.say(f"Your name is taken on that server, trying {ev.get('username')}.")
             elif name == "group_joined":
@@ -794,6 +1223,7 @@ def run_gui():
                 self.group_name = ""
                 self.joined_index = None
                 self.peers = []
+                self.asked.clear()
                 self.refresh_groups()
                 self.refresh_people()
                 self.update_status_line()
@@ -803,6 +1233,7 @@ def run_gui():
                 self.engine.call("peers", self.got_peers)
             elif name == "peer_left":
                 self.say(f"{ev.get('user')} left.")
+                self.asked.discard(ev.get("user"))
                 self.engine.call("peers", self.got_peers)
             elif name == "peer_join_failed":
                 self.say(f"Could not connect to {ev.get('user')}. A firewall may be in the way.")
@@ -814,6 +1245,9 @@ def run_gui():
                 self.error(ev.get("message", "something went wrong"))
             elif name == "recording_stopped":
                 self.set_record_button(False)
+            elif name == "public_group":
+                if self.public_dialog is not None:
+                    self.public_dialog.refresh()
 
         # ---------- status and people ----------
         def poll(self):
@@ -835,32 +1269,69 @@ def run_gui():
                 self.peers = []
                 self.refresh_groups()
                 self.refresh_people()
-            # the controls follow SonoBus, without acting on it again
-            with GObject.signal_handler_block(self.mic_scale, self.mic_handler):
-                if not self.mic_scale.has_focus():
-                    self.mic_scale.set_value(round(r.get("mic_gain", 1.0) * 100))
-            with GObject.signal_handler_block(self.mic_mute, self.mic_mute_handler):
-                self.mic_mute.set_active(bool(r.get("mic_muted")))
-            with GObject.signal_handler_block(self.monitor, self.monitor_handler):
-                self.monitor.set_active(bool(r.get("monitor_on")))
-            self.set_record_button(bool(r.get("recording")))
+            self.update_controls()
             self.update_status_line()
+
+        def format_by_index(self, i):
+            return next((f for f in self.formats if f.get("index") == i), None)
+
+        def update_controls(self):
+            """The controls follow SonoBus, without acting on it again; a
+            control being used is left alone."""
+            st = self.status
+            self.updating = True
+            try:
+                q = self.format_by_index(st.get("send_quality"))
+                self.quality_button.set_label("Send quality: " + (quality_text(q) if q else "unknown"))
+                ch = dict(CHANNEL_CHOICES).get(st.get("send_channels"), "unknown")
+                self.channels_button.set_label("Mono or stereo: " + ch.lower())
+                self.send_mute.set_active(bool(st.get("mic_muted")))
+                self.monitor.set_active(bool(st.get("monitor_on")))
+                self.mute_all.set_active(bool(st.get("output_muted")))
+                self.met_on.set_active(bool(st.get("metronome_on")))
+                self.met_send.set_active(bool(st.get("metronome_sent")))
+                for w, value in ((self.mic_scale, st.get("mic_gain", 1.0) * 100),
+                                 (self.monitor_scale, st.get("monitor_level", 0.0) * 100),
+                                 (self.output_scale, st.get("output_level", 1.0) * 100),
+                                 (self.met_scale, st.get("metronome_level", 0.5) * 100),
+                                 (self.tempo_spin, st.get("metronome_tempo", 120))):
+                    if not w.has_focus():
+                        w.set_value(round(value))
+                mode = st.get("default_buffer_mode")
+                self.default_buffer_button.set_label(
+                    "Buffer for people who join: " + self.buffer_label(self.buffer_choice(mode, st.get("default_buffer_ms"))))
+                self.rec_options_button.set_label("Recording options: " + self.recording_text())
+            finally:
+                self.updating = False
+            self.set_record_button(bool(st.get("recording")))
+
+        def recording_text(self):
+            st = self.status
+            fmt = (st.get("record_format") or "flac").upper()
+            bits = "" if fmt == "OGG" else f", {st.get('record_bits', 16)} bit"
+            what = [dict(RECORD_WHAT).get(w, w).split(",")[0].lower() for w in st.get("record_what", ["mix"])]
+            return f"{fmt}{bits}, {' and '.join(what) or 'the whole mix'}"
 
         def set_record_button(self, on):
             with GObject.signal_handler_block(self.record, self.record_handler):
                 self.record.set_active(on)
-                self.record.set_label("Stop _recording" if on else "_Record")
+                self.record.set_label("Stop recording" if on else "Record")
 
         def status_text(self):
             if not self.engine.running:
                 return "SonoBus is not running."
+            q = self.format_by_index(self.status.get("send_quality"))
+            channels = dict(CHANNEL_CHOICES).get(self.status.get("send_channels"), "").lower()
+            sending = f" You send {quality_text(q)}, {channels}." if q else ""
             if not self.group_name:
-                return "Not in a group."
+                return "Not in a group." + sending
             n = len(self.peers)
             people = "nobody else yet" if n == 0 else f"{n} other {'person' if n == 1 else 'people'}"
-            text = f"In group {self.group_name} as {self.username}, with {people}."
+            text = f"In group {self.group_name} as {self.username}, with {people}." + sending
             if self.status.get("mic_muted"):
-                text += " Your microphone is muted."
+                text += " Your sending is muted."
+            if self.status.get("output_muted"):
+                text += " Everyone is muted."
             if self.status.get("recording"):
                 text += " Recording."
             return text
@@ -889,32 +1360,41 @@ def run_gui():
             self.peers = r.get("peers", [])
             self.refresh_people()
             self.update_status_line()
+            self.update_live_label()
+            self.ask_saved_qualities()
+            if self.person_dialog is not None:
+                self.person_dialog.follow()
 
-        def person_text(self, p, latency=None):
+        def ask_saved_qualities(self):
+            """Ask each person again for the quality you asked them for the
+            last time (SonoBus itself does not keep that)."""
+            for p in self.peers:
+                name = p["name"]
+                want = (self.config["people"].get(name) or {}).get("receive_quality")
+                if not want or name in self.asked or not p.get("connected") or not p.get("incoming_quality"):
+                    continue
+                self.asked.add(name)
+                if p.get("receive_quality_name") != want:
+                    self.engine.call("set_peer", lambda r: self.person_changed(r), peer=name,
+                                     receive_quality=want)
+
+        def person_text(self, p):
             text = f"{p['name']}, volume {round(p.get('gain', 1) * 100)} percent"
+            if round((p.get("pan") or 0) * 100):
+                text += f", pan {pan_text(p.get('pan'))}"
             if p.get("muted"):
                 text += ", muted"
             if p.get("soloed"):
                 text += ", solo"
+            if p.get("sending_allowed") is False:
+                text += ", you do not send to them"
             if not p.get("connected"):
                 text += ", connecting"
-            elif latency:
-                text += f", delay {latency} milliseconds"
             return text
 
-        def latency_for(self, p):
-            """The delay shown in a line. It changes a little all the time;
-            the line (and so what the screen reader reads) only changes when
-            it has moved by 20 milliseconds or more."""
-            lat = p.get("latency_ms")
-            if not lat or p.get("latency_estimated"):
-                return self.shown_latency.get(p["name"])
-            lat = int(round(lat / 10.0) * 10)
-            old = self.shown_latency.get(p["name"])
-            if old is None or abs(old - lat) >= 20:
-                self.shown_latency[p["name"]] = lat
-                return lat
-            return old
+        def update_live_label(self):
+            p = self.peer_info(self.selected_person())
+            self.live_label.set_text(live_text(p, self.formats) if p else "")
 
         def refresh_people(self):
             """Keep the lines in place and change only their text, so the
@@ -928,7 +1408,7 @@ def run_gui():
                     self.people.remove(child)
                 self.person_rows = {}
                 for p in self.peers:
-                    r = self.row(self.person_text(p, self.latency_for(p)), person=p["name"])
+                    r = self.row(self.person_text(p), person=p["name"])
                     self.people.add(r)
                     self.person_rows[p["name"]] = r
                 if not self.peers:
@@ -945,7 +1425,7 @@ def run_gui():
                 for p in self.peers:
                     r = self.person_rows.get(p["name"])
                     if r is not None:
-                        text = self.person_text(p, self.latency_for(p))
+                        text = self.person_text(p)
                         if r.label.get_text() != text:
                             self.set_row(r, text)
 
@@ -971,17 +1451,22 @@ def run_gui():
                 if old["name"] == p["name"]:
                     self.peers[i] = p
             self.refresh_people()
+            self.update_live_label()
+            if self.person_dialog is not None:
+                self.person_dialog.follow()
             if spoken:
                 self.speak(spoken(p))
 
-        def set_person_volume(self, pct):
-            name = self.need_person()
+        def set_peer(self, name, spoken=None, **args):
+            self.engine.call("set_peer", lambda r: self.person_changed(r, spoken), peer=name, **args)
+
+        def set_person_volume(self, pct, name=None, speak=True):
+            name = name or self.need_person()
             if not name:
                 return
             pct = max(0, min(200, pct))
-            self.engine.call("set_peer", lambda r: self.person_changed(
-                r, lambda p: f"{p['name']}, {round(p['gain'] * 100)} percent"),
-                peer=name, gain=pct / 100.0)
+            self.set_peer(name, (lambda p: f"{p['name']}, {round(p['gain'] * 100)} percent") if speak else None,
+                          gain=pct / 100.0)
 
         def nudge_person(self, delta):
             name = self.need_person()
@@ -991,81 +1476,209 @@ def run_gui():
             now = round((p.get("gain", 1.0) if p else 1.0) * 100)
             self.set_person_volume(int(round((now + delta) / VOLUME_STEP) * VOLUME_STEP))
 
+        def set_person_pan(self, pct, name=None, speak=True):
+            name = name or self.need_person()
+            if not name:
+                return
+            pct = max(-100, min(100, pct))
+            self.set_peer(name, (lambda p: f"{p['name']}, pan {pan_text(p.get('pan'))}") if speak else None,
+                          pan=pct / 100.0)
+
+        def nudge_pan(self, delta):
+            name = self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+            now = round((p.get("pan") or 0) * 100)
+            self.set_person_pan(int(round((now + delta) / PAN_STEP) * PAN_STEP))
+
         def toggle_person_mute(self):
             name = self.need_person()
             if not name:
                 return
             p = self.peer_info(name) or {}
-            self.engine.call("set_peer", lambda r: self.person_changed(
-                r, lambda q: f"{q['name']} {'muted' if q['muted'] else 'unmuted'}."),
-                peer=name, muted=not p.get("muted"))
+            self.set_peer(name, lambda q: f"{q['name']} {'muted' if q['muted'] else 'unmuted'}.",
+                          muted=not p.get("muted"))
 
         def toggle_person_solo(self):
             name = self.need_person()
             if not name:
                 return
             p = self.peer_info(name) or {}
-            self.engine.call("set_peer", lambda r: self.person_changed(
-                r, lambda q: f"Solo {'on' if q['soloed'] else 'off'} for {q['name']}."),
-                peer=name, solo=not p.get("soloed"))
+            self.set_peer(name, lambda q: f"Solo {'on' if q['soloed'] else 'off'} for {q['name']}.",
+                          solo=not p.get("soloed"))
+
+        def toggle_person_sending(self):
+            name = self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+            self.set_peer(name, lambda q: (f"{q['name']} gets your sound again." if q.get("sending_allowed")
+                                           else f"You no longer send your sound to {q['name']}."),
+                          sending=p.get("sending_allowed") is False)
+
+        def quality_choices(self, with_none=False):
+            items = [(-1, "No preference (what they choose)")] if with_none else []
+            return items + [(f["index"], quality_text(f)) for f in self.formats]
+
+        def person_receive_quality_menu(self, event=None, widget=None, name=None):
+            name = name or self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+
+            def apply(i):
+                f = self.format_by_index(i)
+                self.config["people"].setdefault(name, {})["receive_quality"] = f["name"] if f else ""
+                if not f:
+                    self.config["people"][name].pop("receive_quality", None)
+                self.save()
+                self.asked.add(name)
+                self.set_peer(name, lambda q: (f"You ask {q['name']} to send you "
+                                               f"{quality_text(f)}." if f else
+                                               f"No preference for what {q['name']} sends you."),
+                              receive_quality=i)
+            self.choice_menu(self.quality_choices(True), p.get("receive_quality", -1), apply,
+                             widget or self.person_rows.get(name) or self.people, event)
+
+        def person_send_quality_menu(self, event=None, widget=None, name=None):
+            name = name or self.need_person()
+            if not name:
+                return
+            p = self.peer_info(name) or {}
+
+            def apply(i):
+                f = self.format_by_index(i)
+                self.set_peer(name, lambda q: f"You send {q['name']} {quality_text(f)}.", send_quality=i)
+            self.choice_menu(self.quality_choices(), p.get("send_quality"), apply,
+                             widget or self.person_rows.get(name) or self.people, event)
 
         def buffer_args(self, choice):
             if choice.startswith("manual:"):
                 return {"mode": "manual", "ms": float(choice.split(":")[1])}
             return {"mode": choice}
 
-        def buffer_items(self, apply, current=None):
-            items = []
-            for choice, label in BUFFER_CHOICES:
-                mark = " (now)" if choice == current else ""
-                items.append((label.replace("_", "__") + mark, lambda c=choice: apply(c), None, None))
-            return items
+        def buffer_choice(self, mode, ms):
+            if mode == "manual":
+                return f"manual:{int(round(ms or 0))}"
+            return mode or "auto"
 
-        def person_buffer_menu(self, event=None):
-            name = self.need_person()
+        def buffer_label(self, choice):
+            if choice in dict(BUFFER_CHOICES):
+                return dict(BUFFER_CHOICES)[choice]
+            if choice.startswith("manual:"):
+                return f"Fixed, {choice.split(':')[1]} milliseconds"
+            return choice
+
+        def person_buffer_menu(self, event=None, widget=None, name=None):
+            name = name or self.need_person()
             if not name:
                 return
             p = self.peer_info(name) or {}
-            current = p.get("buffer_mode")
-            if current == "manual":
-                current = f"manual:{int(round(p.get('buffer_ms', 0)))}"
+            current = self.buffer_choice(p.get("buffer_mode"), p.get("buffer_ms"))
 
             def apply(choice):
                 a = self.buffer_args(choice)
                 args = {"buffer_mode": a["mode"]}
                 if "ms" in a:
                     args["buffer_ms"] = a["ms"]
-                self.engine.call("set_peer", lambda r: self.person_changed(
-                    r, lambda q: f"Buffer for {q['name']}: {self.buffer_label(choice)}."),
-                    peer=name, **args)
-            row = self.person_rows.get(name) or self.people
-            self.popup(self.buffer_items(apply, current), row, event)
+                self.set_peer(name, lambda q: f"Buffer for {q['name']}: {self.buffer_label(choice)}.", **args)
+            self.choice_menu(BUFFER_CHOICES, current, apply,
+                             widget or self.person_rows.get(name) or self.people, event)
 
-        def buffer_label(self, choice):
-            return dict(BUFFER_CHOICES).get(choice, choice)
+        def reset_person_buffer(self, name=None):
+            name = name or self.need_person()
+            if not name:
+                return
+            self.set_peer(name, lambda q: f"Buffer for {q['name']} reset, now "
+                                          f"{int(round(q.get('buffer_ms', 0)))} milliseconds.",
+                          reset_buffer=True)
+
+        def reset_person_stats(self, name=None):
+            name = name or self.need_person()
+            if not name:
+                return
+            self.set_peer(name, lambda q: f"Packet counts for {q['name']} start again.", reset_stats=True)
+
+        def say_person(self, name=None):
+            name = name or self.need_person()
+            if not name:
+                return
+
+            def got(r):
+                if not r.get("ok"):
+                    self.error(r.get("error", ""))
+                    return
+                self.got_peers(r)
+                p = self.peer_info(name)
+                self.speak(live_text(p, self.formats) if p else f"{name} is no longer here.")
+            self.engine.call("peers", got)
 
         def default_buffer_menu(self, event=None, widget=None):
-            current = self.status.get("default_buffer_mode")
+            current = self.buffer_choice(self.status.get("default_buffer_mode"),
+                                         self.status.get("default_buffer_ms"))
 
             def apply(choice):
                 a = self.buffer_args(choice)
-                self.engine.call("set_default_buffer", lambda r: self.say(
-                    f"Buffer for everyone: {self.buffer_label(choice)}." if r.get("ok")
-                    else "Error: " + r.get("error", "")), all=True, **a)
-            self.popup(self.buffer_items(apply, current), widget or self.people, event)
+                self.engine.call("set_default_buffer", lambda r: self.my_sound_changed(
+                    r, lambda q: f"Buffer for everyone: {self.buffer_label(choice)}."), all=True, **a)
+            self.choice_menu(BUFFER_CHOICES, current, apply, widget or self.default_buffer_button, event)
 
-        # ---------- your microphone ----------
+        def reset_all_buffers(self):
+            self.engine.call("reset_buffer", lambda r: self.speak(
+                f"Buffer reset for {r.get('reset', 0)} {'person' if r.get('reset') == 1 else 'people'} "
+                "on an automatic buffer." if r.get("ok") else "Error: " + r.get("error", "")))
+
+        def say_levels(self):
+            def got_levels(lv):
+                def got_peers(r):
+                    if r.get("ok"):
+                        self.got_peers(r)
+                    parts = [f"You: microphone {level_text(lv.get('input_db'))}, "
+                             f"sending {level_text(lv.get('send_db'))}, "
+                             f"hearing {level_text(lv.get('output_db'))}."]
+                    parts += [live_text(p, self.formats) for p in self.peers]
+                    if not self.peers:
+                        parts.append("Nobody else is here." if self.group_name else "You are not in a group.")
+                    self.speak(" ".join(parts))
+                self.engine.call("peers", got_peers)
+            self.engine.call("levels", got_levels)
+
+        # ---------- what you send and hear ----------
         def my_sound_changed(self, r, spoken=None):
             if not r.get("ok"):
                 self.error(r.get("error", "That did not work."))
                 return
             self.status.update({k: v for k, v in r.items() if k not in ("ok", "id", "cmd")})
-            self.got_status(self.status)
+            self.update_controls()
+            self.update_status_line()
             if spoken:
                 self.speak(spoken(r))
 
-        def mic_scale_moved(self, scale):
-            pct = int(round(scale.get_value()))
+        def send_quality_menu(self, widget=None):
+            def apply(i):
+                f = self.format_by_index(i)
+                self.engine.call("set_send", lambda r: self.my_sound_changed(
+                    r, lambda q: f"Send quality: {quality_text(f)}."), quality=i)
+            self.choice_menu(self.quality_choices(), self.status.get("send_quality"), apply,
+                             widget or self.quality_button)
+
+        def channels_menu(self, widget=None):
+            def apply(ch):
+                self.engine.call("set_send", lambda r: self.my_sound_changed(
+                    r, lambda q: f"You send {dict(CHANNEL_CHOICES)[ch].lower()}."), channels=ch)
+            self.choice_menu(CHANNEL_CHOICES, self.status.get("send_channels"), apply,
+                             widget or self.channels_button)
+
+        def set_send_mute(self, muted):
+            self.engine.call("set_mic", lambda r: self.my_sound_changed(
+                r, lambda q: "Your sending is muted. The others do not hear you." if q["mic_muted"]
+                else "The others hear you again."), muted=muted)
+
+        def toggle_send_mute(self):
+            self.set_send_mute(not self.status.get("mic_muted"))
+
+        def mic_scale_moved(self, pct):
             self.engine.call("set_mic", lambda r: self.my_sound_changed(r), gain=pct / 100.0)
 
         def nudge_mic(self, delta):
@@ -1074,57 +1687,211 @@ def run_gui():
             self.engine.call("set_mic", lambda r: self.my_sound_changed(
                 r, lambda q: f"Microphone {round(q['mic_gain'] * 100)} percent."), gain=pct / 100.0)
 
-        def set_mic_mute(self, muted):
-            self.engine.call("set_mic", lambda r: self.my_sound_changed(
-                r, lambda q: "Microphone muted. The others do not hear you." if q["mic_muted"]
-                else "Microphone on."), muted=muted)
-
-        def toggle_mic_mute(self):
-            self.set_mic_mute(not self.status.get("mic_muted"))
-
         def set_monitor(self, on):
             self.engine.call("set_monitor", lambda r: self.my_sound_changed(
-                r, lambda q: "You hear yourself." if q["monitor_on"] else "You no longer hear yourself."),
+                r, lambda q: (f"You hear yourself, {round(q['monitor_level'] * 100)} percent. "
+                              "Use headphones." if q["monitor_on"] else "You no longer hear yourself.")),
                 on=on)
 
         def toggle_monitor(self):
             self.set_monitor(not self.status.get("monitor_on"))
 
+        def monitor_scale_moved(self, pct):
+            self.engine.call("set_monitor", lambda r: self.my_sound_changed(r), level=pct / 100.0)
+
+        def nudge_monitor(self, delta):
+            now = round(self.status.get("monitor_level", 0.0) * 100)
+            pct = max(0, min(100, int(round((now + delta) / LEVEL_STEP) * LEVEL_STEP)))
+            self.engine.call("set_monitor", lambda r: self.my_sound_changed(
+                r, lambda q: f"Hear myself {round(q['monitor_level'] * 100)} percent."), level=pct / 100.0)
+
+        def output_scale_moved(self, pct):
+            self.engine.call("set_output", lambda r: self.my_sound_changed(r), level=pct / 100.0)
+
+        def nudge_output(self, delta):
+            now = round(self.status.get("output_level", 1.0) * 100)
+            pct = max(0, min(200, int(round((now + delta) / LEVEL_STEP) * LEVEL_STEP)))
+            self.engine.call("set_output", lambda r: self.my_sound_changed(
+                r, lambda q: f"Everyone {round(q['output_level'] * 100)} percent."), level=pct / 100.0)
+
+        def set_mute_all(self, muted):
+            self.engine.call("set_output", lambda r: self.my_sound_changed(
+                r, lambda q: "Everyone is muted. You hear nobody." if q["output_muted"]
+                else "You hear everyone again."), muted=muted)
+
+        def toggle_mute_all(self):
+            self.set_mute_all(not self.status.get("output_muted"))
+
+        # ---------- metronome ----------
+        def set_metronome(self, spoken=None, **args):
+            self.engine.call("set_metronome", lambda r: self.my_sound_changed(r, spoken), **args)
+
+        def toggle_metronome(self):
+            on = not self.status.get("metronome_on")
+            self.set_metronome(lambda q: (f"Metronome on, {int(q['metronome_tempo'])} beats a minute."
+                                          if q["metronome_on"] else "Metronome off."), on=on)
+
+        def nudge_tempo(self, delta):
+            now = self.status.get("metronome_tempo", 120)
+            tempo = max(10, min(400, int(round((now + delta) / TEMPO_STEP) * TEMPO_STEP)))
+            self.set_metronome(lambda q: f"Tempo {int(q['metronome_tempo'])}.", tempo=tempo)
+
+        def nudge_met_level(self, delta):
+            now = round(self.status.get("metronome_level", 0.5) * 100)
+            pct = max(0, min(100, int(round((now + delta) / LEVEL_STEP) * LEVEL_STEP)))
+            self.set_metronome(lambda q: f"Metronome {round(q['metronome_level'] * 100)} percent.",
+                               level=pct / 100.0)
+
+        def toggle_met_send(self):
+            send = not self.status.get("metronome_sent")
+            self.set_metronome(lambda q: ("The others hear your metronome." if q["metronome_sent"]
+                                          else "Only you hear your metronome."), send=send)
+
+        def enter_is_ok(self, d):
+            """Enter on a check box, a choice, a number or a slider in a
+            dialog presses OK (as on Windows), where GTK would only toggle
+            it; Space still toggles."""
+            def on_key(w, ev):
+                if (Gdk.keyval_name(ev.keyval) in ("Return", "KP_Enter")
+                        and not ev.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK)
+                        and isinstance(d.get_focus(), (Gtk.CheckButton, Gtk.SpinButton, Gtk.Scale,
+                                                       Gtk.ComboBox))):
+                    if isinstance(d.get_focus(), Gtk.SpinButton):
+                        d.get_focus().update()
+                    d.response(Gtk.ResponseType.OK)
+                    return True
+                return False
+            d.connect("key-press-event", on_key)
+
         # ---------- recording ----------
+        def record_dir(self):
+            return self.config.get("record_dir") or RECORD_DIR
+
         def set_recording(self, on):
             if on:
-                os.makedirs(RECORD_DIR, exist_ok=True)
+                folder = self.record_dir()
+                os.makedirs(folder, exist_ok=True)
 
                 def started(r):
                     if r.get("ok"):
                         self.status["recording"] = True
                         self.set_record_button(True)
-                        self.say("Recording. The file is " + os.path.basename(r.get("file", "")) + ", in Music, SonoBus.")
+                        self.say("Recording. The file is " + os.path.basename(r.get("file", ""))
+                                 + ", in " + self.folder_text(folder) + ".")
                     else:
                         self.set_record_button(False)
                         self.error("Recording did not start: " + r.get("error", ""))
-                self.engine.call("record_start", started, folder=RECORD_DIR)
+                self.engine.call("record_start", started, folder=folder)
             else:
                 def stopped(r):
                     self.status["recording"] = False
                     self.set_record_button(False)
                     if r.get("ok"):
                         self.say(f"Recording stopped after {duration_text(r.get('seconds', 0))}. "
-                                 "It is in Music, SonoBus.")
+                                 f"It is in {self.folder_text(self.record_dir())}.")
                     else:
                         self.error(r.get("error", "Not recording."))
                 self.engine.call("record_stop", stopped)
+
+        def folder_text(self, folder):
+            if os.path.abspath(folder) == os.path.abspath(RECORD_DIR):
+                return "Music, SonoBus"
+            home = os.path.expanduser("~")
+            return folder.replace(home + os.sep, "") if folder.startswith(home + os.sep) else folder
 
         def toggle_record(self):
             self.set_recording(not self.status.get("recording"))
 
         def open_recordings(self):
-            os.makedirs(RECORD_DIR, exist_ok=True)
+            folder = self.record_dir()
+            os.makedirs(folder, exist_ok=True)
             try:
-                subprocess.Popen(["xdg-open", RECORD_DIR], stdout=subprocess.DEVNULL,
+                subprocess.Popen(["xdg-open", folder], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             except OSError as e:
                 self.error(f"Could not open the folder: {e.strerror}")
+
+        def recording_options(self):
+            st = self.status
+            d = Gtk.Dialog(title="Recording Options", transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_OK", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            self.enter_is_ok(d)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(box, f"set_margin_{side}")(10)
+            box.pack_start(Gtk.Label(label="File format:", xalign=0), False, False, 0)
+            fmt_buttons = {}
+            prev = None
+            # (the letters are all different, so Alt with each one chooses it)
+            for key, label in (("flac", "_FLAC"), ("wav", "_WAV"), ("ogg", "O_GG")):
+                b = Gtk.RadioButton.new_with_mnemonic_from_widget(prev, label)
+                prev = b
+                fmt_buttons[key] = b
+                box.pack_start(b, False, False, 0)
+            fmt_buttons.get(st.get("record_format"), fmt_buttons["flac"]).set_active(True)
+            box.pack_start(Gtk.Label(label="Bits (for FLAC and WAV):", xalign=0), False, False, 0)
+            b16 = Gtk.RadioButton.new_with_mnemonic_from_widget(None, "_16 bit")
+            b24 = Gtk.RadioButton.new_with_mnemonic_from_widget(b16, "_24 bit")
+            (b24 if st.get("record_bits") == 24 else b16).set_active(True)
+            for b in (b16, b24):
+                box.pack_start(b, False, False, 0)
+
+            def ogg_changed(*_a):
+                ogg = fmt_buttons["ogg"].get_active()
+                b16.set_sensitive(not ogg)
+                b24.set_sensitive(not ogg)
+            fmt_buttons["ogg"].connect("toggled", ogg_changed)
+            ogg_changed()
+            box.pack_start(Gtk.Label(label="What is recorded (one file each):", xalign=0), False, False, 0)
+            what_buttons = {}
+            mnemonics = {"mix": "The whole _mix, as you hear it", "mix-minus-self": "The mix withou_t you",
+                         "self": "Only _you", "individual": "Each _person in a file of their own"}
+            for key, _label in RECORD_WHAT:
+                c = Gtk.CheckButton.new_with_mnemonic(mnemonics[key])
+                c.set_active(key in st.get("record_what", ["mix"]))
+                what_buttons[key] = c
+                box.pack_start(c, False, False, 0)
+            folder = [self.record_dir()]
+            folder_label = Gtk.Label(xalign=0)
+            folder_label.set_line_wrap(True)
+
+            def show_folder():
+                folder_label.set_text("Folder: " + self.folder_text(folder[0]))
+            show_folder()
+            box.pack_start(folder_label, False, False, 0)
+            choose = Gtk.Button.new_with_mnemonic("C_hoose Folder...")
+
+            def choose_folder(_w):
+                fc = Gtk.FileChooserDialog(title="Folder for Recordings", transient_for=d, modal=True,
+                                           action=Gtk.FileChooserAction.SELECT_FOLDER)
+                fc.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+                fc.add_button("_Choose", Gtk.ResponseType.OK)
+                os.makedirs(folder[0], exist_ok=True)
+                fc.set_current_folder(folder[0])
+                if fc.run() == Gtk.ResponseType.OK and fc.get_filename():
+                    folder[0] = fc.get_filename()
+                    show_folder()
+                fc.destroy()
+            choose.connect("clicked", choose_folder)
+            box.pack_start(choose, False, False, 0)
+            d.get_content_area().pack_start(box, True, True, 0)
+            d.show_all()
+            fmt_buttons.get(st.get("record_format"), fmt_buttons["flac"]).grab_focus()
+            resp = d.run()
+            fmt = next(k for k, b in fmt_buttons.items() if b.get_active())
+            bits = 24 if b24.get_active() else 16
+            what = [k for k, c in what_buttons.items() if c.get_active()] or ["mix"]
+            d.destroy()
+            if resp != Gtk.ResponseType.OK:
+                return
+            if folder[0] != self.record_dir():
+                self.config["record_dir"] = folder[0]
+                self.save()
+            self.engine.call("set_recording", lambda r: self.my_sound_changed(
+                r, lambda q: "Recording options: " + self.recording_text() + "."),
+                format=fmt, bits=bits, what=what, folder=folder[0])
 
         # ---------- chat ----------
         def chat_add(self, line):
@@ -1166,8 +1933,7 @@ def run_gui():
 
         def set_chat_to(self, name):
             self.chat_to = name or ""
-            label = f"Message to _{name}:" if name else "Message to _everyone:"
-            self.to_label.set_text_with_mnemonic(label)
+            self.to_label.set_text(f"Message to {name}:" if name else "Message to everyone:")
             self.entry.get_accessible().set_name(f"Private message to {name}" if name else "Message to everyone")
 
         def private_message(self):
@@ -1237,13 +2003,15 @@ def run_gui():
             i = self.need_group()
             if i is None:
                 return
+            self.join(self.config["groups"][i], i)
+
+        def join(self, g, index=None):
             if not self.engine.running:
-                self.say("SonoBus is not running. Try Audio, Restart SonoBus.")
+                self.say("SonoBus is not running. Try Tools, Restart SonoBus.")
                 return
-            g = self.config["groups"][i]
-            self.joining_index = i
+            self.joining_index = index
             self.refresh_groups()
-            self.say(f"Joining {g['name']}.")
+            self.say(f"Joining {g.get('name') or g['group']}.")
 
             def answered(r):
                 if not r.get("ok"):
@@ -1252,7 +2020,7 @@ def run_gui():
                     self.error(r.get("error", "Could not join."))
             self.engine.call("connect", answered, server=g.get("server") or DEFAULT_SERVER,
                              group=g["group"], password=g.get("password", ""),
-                             username=g.get("username") or full_name())
+                             username=g.get("username") or full_name(), public=bool(g.get("public")))
 
         def leave_group(self):
             if not self.group_name and self.joining_index is None:
@@ -1265,6 +2033,7 @@ def run_gui():
                 self.joined_index = None
                 self.joining_index = None
                 self.peers = []
+                self.asked.clear()
                 self.refresh_groups()
                 self.refresh_people()
                 self.update_status_line()
@@ -1307,11 +2076,15 @@ def run_gui():
             show = Gtk.CheckButton.new_with_mnemonic("Sh_ow the password")
             show.connect("toggled", lambda w: entries["password"].set_visibility(w.get_active()))
             grid.attach(show, 1, len(fields), 1, 1)
+            public = Gtk.CheckButton.new_with_mnemonic(
+                "P_ublic group: anyone on the server can find it and join")
+            public.set_active(bool(g.get("public")))
+            grid.attach(public, 1, len(fields) + 1, 1, 1)
             note = Gtk.Label(xalign=0)
             note.set_line_wrap(True)
             note.set_text("The server is normally aoo.sonobus.net, the free public SonoBus "
                           "server. A group on a private server is written as address:port.")
-            grid.attach(note, 0, len(fields) + 1, 2, 1)
+            grid.attach(note, 0, len(fields) + 2, 2, 1)
             d.get_content_area().pack_start(grid, True, True, 0)
             d.show_all()
             entries["name" if not g.get("name") else "group"].grab_focus()
@@ -1332,6 +2105,8 @@ def run_gui():
                     continue
                 out["name"] = out["name"] or out["group"]
                 out["server"] = out["server"] or DEFAULT_SERVER
+                if public.get_active():
+                    out["public"] = True
                 d.destroy()
                 return out
 
@@ -1342,14 +2117,65 @@ def run_gui():
                 self.say("The old saved groups file could not be read. "
                          f"It was kept as {os.path.basename(kept)}.")
 
-        def add_group(self):
-            g = self.group_dialog("Add a Group")
+        def add_group(self, g=None):
+            g = self.group_dialog("Add a Group", g)
             if not g:
                 return
             self.config["groups"].append(g)
             self.save()
             self.refresh_groups(take_focus=True, focus_index=len(self.config["groups"]) - 1)
             self.say(f"Added {g['name']}. Press Enter on it to join.")
+
+        def clipboard(self):
+            return Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+
+        def add_group_from_link(self):
+            text = self.clipboard().wait_for_text() or ""
+            d = Gtk.Dialog(title="Add a Group from a Link", transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Next", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(box, f"set_margin_{side}")(10)
+            lab = Gtk.Label.new_with_mnemonic("The SonoBus _link someone sent you:")
+            lab.set_xalign(0)
+            e = Gtk.Entry()
+            e.set_activates_default(True)
+            e.set_text(text.strip() if parse_group_link(text) else "")
+            e.get_accessible().set_name("The SonoBus link someone sent you")
+            lab.set_mnemonic_widget(e)
+            box.pack_start(lab, False, False, 0)
+            box.pack_start(e, False, False, 0)
+            d.get_content_area().pack_start(box, True, True, 0)
+            d.show_all()
+            e.grab_focus()
+            while True:
+                resp = d.run()
+                if resp != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return
+                g = parse_group_link(e.get_text())
+                if g:
+                    break
+                self.speak("That is not a SonoBus group link. It starts with "
+                           "http://go.sonobus.net/sblaunch or sonobus://.")
+            d.destroy()
+            g["username"] = full_name()
+            self.add_group(g)
+
+        def copy_link(self):
+            i = self.joined_index if self.joined_index is not None else self.selected_group_index()
+            if i is None:
+                self.say("No group selected. Press Control+N to add one.")
+                return
+            g = self.config["groups"][i]
+            link = group_link(g)
+            cb = self.clipboard()
+            cb.set_text(link, -1)
+            cb.store()
+            self.say(f"The link to {g['name']} is copied. Paste it to the others"
+                     + (", it has the group password in it." if g.get("password") else "."))
 
         def edit_group(self):
             i = self.need_group()
@@ -1386,7 +2212,20 @@ def run_gui():
             self.refresh_groups(take_focus=True, focus_index=max(0, i - 1))
             self.say(f"Removed {g['name']}.")
 
-        # ---------- sound device ----------
+        def public_groups(self):
+            if not self.engine.running:
+                self.say("SonoBus is not running.")
+                return
+            PublicGroups(self).run()
+
+        # ---------- one person's settings ----------
+        def person_settings(self):
+            name = self.need_person()
+            if not name:
+                return
+            PersonSettings(self, name).run()
+
+        # ---------- sound device and options ----------
         def choose_device(self):
             if not self.engine.running:
                 self.say("SonoBus is not running.")
@@ -1402,6 +2241,7 @@ def run_gui():
             d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
             d.add_button("_OK", Gtk.ResponseType.OK)
             d.set_default_response(Gtk.ResponseType.OK)
+            self.enter_is_ok(d)
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             box.set_margin_start(10)
             box.set_margin_end(10)
@@ -1442,6 +2282,26 @@ def run_gui():
                 choose.set_active(True)
             else:
                 follow.set_active(True)
+            # the buffer size: smaller is less delay, bigger fewer dropouts
+            sizes = r.get("buffer_sizes") or []
+            size_box = Gtk.Box(spacing=8)
+            lab = Gtk.Label.new_with_mnemonic("_Buffer size, samples (smaller: less delay):")
+            size_combo = Gtk.ComboBoxText()
+            size_combo.append("", "As the device chooses")
+            for n in sizes:
+                size_combo.append(str(n), f"{n} samples, {n * 1000.0 / (r.get('sample_rate') or 48000):.1f} milliseconds")
+            want_size = (self.config.get("audio") or {}).get("buffer_size")
+            size_combo.set_active_id(str(want_size) if want_size in sizes else "")
+            size_combo.get_accessible().set_name("Buffer size")
+            lab.set_mnemonic_widget(size_combo)
+            size_box.pack_start(lab, False, False, 0)
+            size_box.pack_start(size_combo, False, False, 0)
+            box.pack_start(size_box, False, False, 0)
+            now = Gtk.Label(xalign=0)
+            now.set_line_wrap(True)
+            now.set_text(f"Now: {r.get('type', '')}, {r.get('buffer_size', '?')} samples at "
+                         f"{int(r.get('sample_rate') or 0)} Hz.")
+            box.pack_start(now, False, False, 0)
             d.get_content_area().pack_start(box, True, True, 0)
             d.show_all()
             (choose if choose.get_active() else follow).grab_focus()
@@ -1449,32 +2309,84 @@ def run_gui():
             use_jack = choose.get_active()
             inp = combos["input"].get_active_text()
             out = combos["output"].get_active_text()
+            size = size_combo.get_active_id()
             d.destroy()
             if resp != Gtk.ResponseType.OK:
                 return
+            extra = {"buffer_size": int(size)} if size else {}
             if use_jack and inp and out:
-                self.config["audio"] = {"type": "JACK", "input": inp, "output": out}
-                self.engine.call("set_audio", self.device_set, type="JACK", input=inp, output=out)
+                self.config["audio"] = dict({"type": "JACK", "input": inp, "output": out}, **extra)
+                self.engine.call("set_audio", self.device_set, type="JACK", input=inp, output=out, **extra)
             else:
-                self.config["audio"] = {"type": "default"}
+                self.config["audio"] = dict({"type": "default"}, **extra)
                 self.engine.call("set_audio", self.device_set, type="ALSA",
-                                 input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA)
+                                 input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA, **extra)
             self.save()
 
         def device_set(self, r):
             if r.get("ok") and r.get("running"):
+                size = f", {r.get('buffer_size')} samples" if r.get("buffer_size") else ""
                 if r.get("type") == "JACK":
-                    self.say(f"Sound: microphone {r.get('input')}, output {r.get('output')}.")
+                    self.say(f"Sound: microphone {r.get('input')}, output {r.get('output')}{size}.")
                 else:
-                    self.say("Sound: Sona's default microphone and speakers.")
+                    self.say(f"Sound: Sona's default microphone and speakers{size}.")
             else:
                 self.error("The sound device could not be opened: " + r.get("error", "not running"))
+
+        def options_dialog(self):
+            st = self.status
+            d = Gtk.Dialog(title="Options", transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_OK", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            self.enter_is_ok(d)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(grid, f"set_margin_{side}")(10)
+            lab = Gtk.Label.new_with_mnemonic("_Volume new people start at, percent:")
+            lab.set_xalign(0)
+            level = Gtk.SpinButton(adjustment=Gtk.Adjustment(
+                value=round(st.get("default_peer_level", 1.0) * 100), lower=0, upper=100,
+                step_increment=5, page_increment=10), climb_rate=1, digits=0)
+            level.get_accessible().set_name("Volume new people start at, percent")
+            lab.set_mnemonic_widget(level)
+            grid.attach(lab, 0, 0, 1, 1)
+            grid.attach(level, 1, 0, 1, 1)
+            fixed = Gtk.CheckButton.new_with_mnemonic("Use a _fixed network port (UDP), for a router that forwards it:")
+            fixed.set_active(bool(st.get("udp_port")))
+            port = Gtk.SpinButton(adjustment=Gtk.Adjustment(
+                value=st.get("udp_port") or st.get("udp_local_port") or 11000, lower=1024, upper=65535,
+                step_increment=1, page_increment=100), climb_rate=1, digits=0)
+            port.get_accessible().set_name("Network port")
+            fixed.bind_property("active", port, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+            grid.attach(fixed, 0, 1, 1, 1)
+            grid.attach(port, 1, 1, 1, 1)
+            note = Gtk.Label(xalign=0)
+            note.set_line_wrap(True)
+            note.set_text(f"The port in use now is {st.get('udp_local_port', 'not known')}. "
+                          "Changing it may make you leave the group for a moment.")
+            grid.attach(note, 0, 2, 2, 1)
+            d.get_content_area().pack_start(grid, True, True, 0)
+            d.show_all()
+            level.grab_focus()
+            resp = d.run()
+            args = {"default_peer_level": level.get_value() / 100.0,
+                    "udp_port": int(port.get_value()) if fixed.get_active() else 0}
+            d.destroy()
+            if resp != Gtk.ResponseType.OK:
+                return
+            if args["udp_port"] == (st.get("udp_port") or 0):
+                del args["udp_port"]
+            self.engine.call("set_options", lambda r: self.my_sound_changed(
+                r, lambda q: (f"New people start at {round(q['default_peer_level'] * 100)} percent. "
+                              + (f"Network port {q['udp_local_port']}." if q.get("udp_port")
+                                 else "Any network port."))), **args)
 
         # ---------- help ----------
         def show_help(self):
             d = Gtk.Dialog(title="Keyboard Help", transient_for=self, modal=True)
             d.add_button("_Close", Gtk.ResponseType.CLOSE)
-            d.set_default_size(520, 480)
+            d.set_default_size(560, 520)
             tv = Gtk.TextView()
             tv.set_editable(False)
             tv.set_cursor_visible(True)
@@ -1498,16 +2410,18 @@ def run_gui():
             d.format_secondary_text(
                 "This window runs SonoBus by Jesse Chappell and the SonoBus "
                 "contributors (sonobus.net, GPL version 3), from Sona's copy "
-                "with a control socket (github.com/chasecichorz/sonobus).")
+                "with a control socket (github.com/sona-linux/sonobus).")
             d.run()
             d.destroy()
 
         # ---------- menus on lines ----------
         def group_menu(self, event):
             if self.selected_group_index() is None:
-                self.popup([("_Add a Group", self.add_group, None, None)], self.groups, event)
+                self.popup([("_Add a Group", self.add_group, None, None),
+                            ("Add a Group from a Lin_k", self.add_group_from_link, None, None),
+                            ("_Public Groups...", self.public_groups, None, None)], self.groups, event)
                 return
-            self.popup(self.group_actions[:7], self.groups.get_selected_row() or self.groups, event)
+            self.popup(self.group_actions[:10], self.groups.get_selected_row() or self.groups, event)
 
         def person_menu(self, event):
             if not self.selected_person():
@@ -1522,8 +2436,11 @@ def run_gui():
                     r.grab_focus()
                     menu(event)
                 return True
-            if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1 and lb is self.groups:
-                self.toggle_join()
+            if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
+                if lb is self.groups:
+                    self.toggle_join()
+                elif self.selected_person():
+                    self.person_settings()
                 return True
             return False
 
@@ -1570,27 +2487,327 @@ def run_gui():
             if ctrl and not shift and not alt and key in ("m", "M"):
                 self.toggle_person_mute()
                 return True
+            if alt and not ctrl and key in ("Return", "KP_Enter"):
+                self.person_settings()
+                return True
             if ctrl or alt:
                 return False
+            if shift:
+                if key in ("Left", "KP_Left"):
+                    self.nudge_pan(-PAN_STEP)
+                elif key in ("Right", "KP_Right"):
+                    self.nudge_pan(PAN_STEP)
+                elif key in ("Home", "KP_Home"):
+                    self.set_person_pan(0)
+                elif key in ("Q", "q"):
+                    self.person_send_quality_menu()
+                elif key in ("R", "r"):
+                    self.reset_person_stats()
+                elif key == "plus":
+                    self.nudge_person(VOLUME_STEP)
+                else:
+                    return False
+                return True
+            if len(key) == 1:
+                key = key.lower()    # also with Caps Lock on
             if key in ("Right", "plus", "KP_Add", "equal"):
                 self.nudge_person(VOLUME_STEP)
             elif key in ("Left", "minus", "KP_Subtract"):
                 self.nudge_person(-VOLUME_STEP)
             elif key in ("Home", "KP_Home"):
                 self.set_person_volume(100)
-            elif key in ("m", "M"):
+            elif key == "m":
                 self.toggle_person_mute()
-            elif key in ("s", "S"):
+            elif key == "s":
                 self.toggle_person_solo()
-            elif key in ("b", "B"):
+            elif key == "d":
+                self.toggle_person_sending()
+            elif key == "q":
+                self.person_receive_quality_menu()
+            elif key == "b":
                 self.person_buffer_menu()
-            elif key in ("p", "P"):
+            elif key == "r":
+                self.reset_person_buffer()
+            elif key == "l":
+                self.say_person()
+            elif key == "p":
                 self.private_message()
             elif key in ("Return", "KP_Enter"):
                 self.person_menu(None)
             else:
                 return False
             return True
+
+    class PersonSettings:
+        """All the settings of one person in a window of their own; each
+        change is used at once. It follows SonoBus while it is open."""
+
+        def __init__(self, win, name):
+            self.win = win
+            self.name = name
+            d = self.dialog = Gtk.Dialog(title=f"Settings for {name}", transient_for=win, modal=True)
+            d.add_button("_Close", Gtk.ResponseType.CLOSE)
+            d.set_default_size(560, -1)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(grid, f"set_margin_{side}")(10)
+            self.updating = False
+            row = 0
+
+            def scale(label, name_, lower, upper, step, cb):
+                nonlocal row
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                s = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,
+                              adjustment=Gtk.Adjustment(value=0, lower=lower, upper=upper,
+                                                        step_increment=step, page_increment=step * 5))
+                s.set_digits(0)
+                s.set_hexpand(True)
+                s.get_accessible().set_name(name_)
+                lab.set_mnemonic_widget(s)
+                s.connect("value-changed", lambda w: None if self.updating else cb(int(round(w.get_value()))))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(s, 1, row, 2, 1)
+                row += 1
+                return s
+
+            self.volume = scale("_Volume, percent:", "Volume, percent", 0, 200, VOLUME_STEP,
+                                lambda v: self.win.set_person_volume(v, self.name, speak=False))
+            self.pan = scale("_Pan, minus is left:", "Pan, minus 100 is left, 100 is right",
+                             -100, 100, PAN_STEP, lambda v: self.win.set_person_pan(v, self.name, speak=False))
+            self.pan.connect("format-value", lambda s, v: pan_text(v / 100.0))
+
+            def check(label, cb):
+                nonlocal row
+                c = Gtk.CheckButton.new_with_mnemonic(label)
+                c.connect("toggled", lambda w: None if self.updating else cb(w.get_active()))
+                grid.attach(c, 1, row, 2, 1)
+                row += 1
+                return c
+
+            self.mute = check("_Mute (you stop hearing them)",
+                              lambda on: self.win.set_peer(self.name, None, muted=on))
+            self.solo = check("_Solo (hear only them, and others on solo)",
+                              lambda on: self.win.set_peer(self.name, None, solo=on))
+            self.sending = check("Send my so_und to them",
+                                 lambda on: self.win.set_peer(self.name, None, sending=on))
+
+            def button(label, cb, col=1):
+                nonlocal row
+                b = Gtk.Button.new_with_mnemonic(label)
+                b.connect("clicked", lambda w: cb(w))
+                grid.attach(b, col, row, 2 if col == 1 else 1, 1)
+                if col == 1:
+                    row += 1
+                return b
+
+            self.recv_q = button("Quality they send _me", lambda w: self.win.person_receive_quality_menu(
+                widget=w, name=self.name))
+            self.send_q = button("Quality I send _them", lambda w: self.win.person_send_quality_menu(
+                widget=w, name=self.name))
+            self.buffer = button("_Buffer", lambda w: self.win.person_buffer_menu(widget=w, name=self.name))
+            lab = Gtk.Label.new_with_mnemonic("_Fixed buffer, milliseconds:")
+            lab.set_xalign(0)
+            self.buffer_ms = Gtk.SpinButton(adjustment=Gtk.Adjustment(
+                value=20, lower=0, upper=1000, step_increment=1, page_increment=10), climb_rate=1, digits=0)
+            self.buffer_ms.get_accessible().set_name("Fixed buffer, milliseconds")
+            lab.set_mnemonic_widget(self.buffer_ms)
+            self.buffer_ms.connect("value-changed", lambda w: None if self.updating else self.win.set_peer(
+                self.name, lambda q: f"Buffer for {q['name']}: fixed, {int(round(q.get('buffer_ms', 0)))} milliseconds.",
+                buffer_mode="manual", buffer_ms=w.get_value()))
+            grid.attach(lab, 0, row, 1, 1)
+            grid.attach(self.buffer_ms, 1, row, 1, 1)
+            row += 1
+            button("_Reset buffer", lambda w: self.win.reset_person_buffer(self.name))
+            self.live = Gtk.Label(xalign=0)
+            self.live.set_line_wrap(True)
+            self.live.set_selectable(True)
+            grid.attach(self.live, 0, row, 3, 1)
+            row += 1
+            button("Say _level, delay and packet loss", lambda w: self.win.say_person(self.name))
+            button("Start packet counts _again", lambda w: self.win.reset_person_stats(self.name))
+            d.get_content_area().pack_start(grid, True, True, 0)
+            self.follow()
+            self.timer = GLib.timeout_add_seconds(2, self.tick)
+
+        def tick(self):
+            self.win.engine.call("peers", self.win.got_peers)
+            return True
+
+        def follow(self):
+            p = self.win.peer_info(self.name)
+            if p is None:
+                self.live.set_text(f"{self.name} is no longer in the group.")
+                return
+            self.updating = True
+            try:
+                for w, value in ((self.volume, p.get("gain", 1.0) * 100), (self.pan, (p.get("pan") or 0) * 100),
+                                 (self.buffer_ms, p.get("buffer_ms", 0))):
+                    if not w.has_focus():
+                        w.set_value(round(value))
+                self.mute.set_active(bool(p.get("muted")))
+                self.solo.set_active(bool(p.get("soloed")))
+                self.sending.set_active(p.get("sending_allowed") is not False)
+                fm = self.win.format_by_index(p.get("receive_quality"))
+                self.recv_q.set_label("Quality they send me: " + (quality_text(fm) if fm else "no preference"))
+                self.send_q.set_label("Quality I send them: " + quality_text(self.win.format_by_index(p.get("send_quality"))))
+                self.buffer.set_label("Buffer: " + self.win.buffer_label(
+                    self.win.buffer_choice(p.get("buffer_mode"), p.get("buffer_ms"))))
+            finally:
+                self.updating = False
+            self.live.set_text("Now: " + live_text(p, self.win.formats))
+
+        def run(self):
+            self.win.person_dialog = self
+            self.dialog.show_all()
+            self.volume.grab_focus()
+            self.dialog.run()
+            GLib.source_remove(self.timer)
+            self.win.person_dialog = None
+            self.dialog.destroy()
+
+    class PublicGroups:
+        """The public groups of a server, which anyone may join."""
+
+        def __init__(self, win):
+            self.win = win
+            i = win.selected_group_index()
+            g = win.config["groups"][i] if i is not None else {}
+            d = self.dialog = Gtk.Dialog(title="Public Groups", transient_for=win, modal=True)
+            d.add_button("_Close", Gtk.ResponseType.CLOSE)
+            d.set_default_size(520, 420)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(box, f"set_margin_{side}")(10)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            self.server = Gtk.Entry()
+            self.server.set_text(g.get("server") or DEFAULT_SERVER)
+            self.username = Gtk.Entry()
+            self.username.set_text(g.get("username") or full_name())
+            for row, (label, e) in enumerate((("Se_rver:", self.server), ("_Your name:", self.username))):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                lab.set_mnemonic_widget(e)
+                e.set_hexpand(True)
+                e.get_accessible().set_name(label.replace("_", "").rstrip(":"))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(e, 1, row, 1, 1)
+            look = Gtk.Button.new_with_mnemonic("_Look for Public Groups")
+            look.connect("clicked", lambda w: self.look())
+            self.server.connect("activate", lambda w: self.look())
+            grid.attach(look, 1, 2, 1, 1)
+            box.pack_start(grid, False, False, 0)
+            lab = Gtk.Label.new_with_mnemonic("_Groups (Enter joins):")
+            lab.set_xalign(0)
+            box.pack_start(lab, False, False, 0)
+            self.list = Gtk.ListBox()
+            self.list.set_selection_mode(Gtk.SelectionMode.BROWSE)
+            self.list.get_accessible().set_name("Public groups")
+            self.list.connect("row-activated", lambda lb, r: self.join())
+            lab.set_mnemonic_widget(self.list)
+            # Alt+G: to the selected group in the list (a list box itself
+            # would take the keyboard, not its line)
+            self.list.connect("mnemonic-activate", lambda w, cycling: self.focus_list() or True)
+            sc = Gtk.ScrolledWindow()
+            sc.set_min_content_height(180)
+            sc.add(self.list)
+            box.pack_start(sc, True, True, 0)
+            buttons = Gtk.Box(spacing=6)
+            join = Gtk.Button.new_with_mnemonic("_Join")
+            join.connect("clicked", lambda w: self.join())
+            add = Gtk.Button.new_with_mnemonic("_Add to My Groups")
+            add.connect("clicked", lambda w: self.add())
+            buttons.pack_start(join, False, False, 0)
+            buttons.pack_start(add, False, False, 0)
+            box.pack_start(buttons, False, False, 0)
+            d.get_content_area().pack_start(box, True, True, 0)
+            self.names = []
+            self.joined = False
+            self.looking = False      # just asked: the list gets the keyboard when it comes
+            self.show([], "Press Enter in the server box, or Look for Public Groups.")
+
+        def focus_list(self):
+            (self.list.get_selected_row() or self.list).grab_focus()
+
+        def show(self, groups, empty_text):
+            sel = self.selected()
+            for c in self.list.get_children():
+                self.list.remove(c)
+            self.names = [g.get("group") for g in groups]
+            for g in groups:
+                n = g.get("count", 0)
+                r = self.win.row(f"{g.get('group')}, {n} {'person' if n == 1 else 'people'}", group=g.get("group"))
+                self.list.add(r)
+            if not groups:
+                self.list.add(self.win.row(empty_text, group=None))
+            self.list.show_all()
+            target = None
+            if sel in self.names:
+                target = self.list.get_row_at_index(self.names.index(sel))
+            self.list.select_row(target or self.list.get_row_at_index(0))
+
+        def selected(self):
+            r = self.list.get_selected_row()
+            return getattr(r, "group", None) if r else None
+
+        def server_text(self):
+            return self.server.get_text().strip() or DEFAULT_SERVER
+
+        def look(self):
+            if self.win.group_name:
+                self.win.say("You are in a group: this shows the public groups of its server.")
+            self.win.say(f"Looking for public groups on {self.server_text()}.")
+            self.looking = True
+            self.win.engine.call("public_groups", self.answered, server=self.server_text(),
+                                 username=self.username.get_text().strip() or full_name())
+
+        def refresh(self):
+            self.win.engine.call("public_groups", self.answered)
+
+        def answered(self, r):
+            if not r.get("ok"):
+                self.win.error(r.get("error", ""))
+                return
+            groups = sorted(r.get("groups", []), key=lambda g: g.get("group", "").lower())
+            self.show(groups, "No public groups yet." if r.get("connected") else "Connecting to the server.")
+            if groups and self.looking:
+                self.looking = False
+                n = len(groups)
+                self.win.speak(f"{n} public {'group' if n == 1 else 'groups'}. Enter joins.")
+                self.focus_list()
+
+        def join(self):
+            name = self.selected()
+            if not name:
+                return
+            self.joined = True
+            self.dialog.response(Gtk.ResponseType.CLOSE)
+            self.win.join({"name": name, "group": name, "server": self.server_text(),
+                           "username": self.username.get_text().strip() or full_name(), "public": True})
+
+        def add(self):
+            name = self.selected()
+            if not name:
+                return
+            g = {"name": name, "group": name, "server": self.server_text(), "password": "",
+                 "username": self.username.get_text().strip() or full_name(), "public": True}
+            self.win.config["groups"].append(g)
+            self.win.save()
+            self.win.refresh_groups(focus_index=len(self.win.config["groups"]) - 1)
+            self.win.say(f"Added {name} to your groups.")
+
+        def run(self):
+            self.win.public_dialog = self
+            self.dialog.show_all()
+            self.server.grab_focus()
+            self.dialog.run()
+            self.win.public_dialog = None
+            self.dialog.destroy()
+            if not self.joined:
+                self.win.engine.call("public_groups", None, watch=False)
+                if not self.win.group_name:
+                    # only connected to look: leave the server again
+                    self.win.engine.call("disconnect")
 
     class SonoBusApp(Gtk.Application):
         def __init__(self):
