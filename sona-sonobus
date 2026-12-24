@@ -589,6 +589,7 @@ def run_gui():
             self.asked = set()            # people we asked for their saved quality
             self.chat_to = ""             # private message to (empty: everyone)
             self.restarts = 0
+            self.audio_tries = 0
             self.quitting = False
             self.updating = False         # True while controls follow SonoBus
             self.public_dialog = None     # the Public Groups window, while open
@@ -1171,9 +1172,17 @@ def run_gui():
                                  input=PIPEWIRE_ALSA, output=PIPEWIRE_ALSA, **extra)
 
         def audio_set(self, r):
-            if not r.get("ok"):
+            if r.get("ok") and r.get("running"):
+                self.audio_tries = 0
+                return
+            # PipeWire may not take the device yet just after it (or the
+            # computer) started: try again a few times before saying so
+            self.audio_tries += 1
+            if self.audio_tries < 4 and self.engine.running:
+                GLib.timeout_add_seconds(2, lambda: self.engine.call("audio", self.check_audio) and False)
+            elif not r.get("ok"):
                 self.error("The sound device could not be opened: " + r.get("error", ""))
-            elif not r.get("running"):
+            else:
                 self.error("The sound device is not running.")
 
         def on_delete(self, *args):
