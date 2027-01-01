@@ -32,7 +32,7 @@ It offers what a SonoBus player uses in SonoBus's own window:
 - The chat, with private messages.
 
 Every function has a control you can see and click, with a name a screen
-reader reads, and a key. F1 in the window lists all the keys; F10 opens
+reader reads, and a key. F1 in the window lists all the keys; Alt by itself or F10 opens
 the menus, where each one is written next to its action. Tab goes through
 everything, F6 from part to part, and Alt+1 to Alt+7 straight to a part.
 
